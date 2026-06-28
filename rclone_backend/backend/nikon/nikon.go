@@ -1,0 +1,570 @@
+// Package nikon provides a read-only rclone backend for Nikon Imaging Cloud.
+//
+// During `rclone config` a visible Chrome window is opened; the user logs in
+// and the backend reads the OIDC tokens from browser storage.  After that
+// tokens are refreshed silently via the captured OIDC endpoint, and files
+// are streamed directly from Nikon's presigned download URLs.
+package nikon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/config/configmap"
+	"github.com/rclone/rclone/fs/config/configstruct"
+	"github.com/rclone/rclone/fs/hash"
+)
+
+func init() {
+	fs.Register(&fs.RegInfo{
+		Name:        "nikon",
+		Description: "Nikon Imaging Cloud (read-only)",
+		NewFs:       NewFs,
+		Config:      configFunc,
+		Options: fs.Options{
+			{
+				Name:      "access_token",
+				Help:      "Access token (set automatically by `rclone config`)",
+				Sensitive: true,
+			},
+			{
+				Name:      "refresh_token",
+				Help:      "OIDC refresh token (set automatically by `rclone config`)",
+				Sensitive: true,
+			},
+			{
+				Name: "token_endpoint",
+				Help: "OIDC token endpoint URL (set automatically by `rclone config`)",
+			},
+			{
+				Name: "client_id",
+				Help: "OIDC client ID (set automatically by `rclone config`)",
+			},
+			{
+				Name: "list_url",
+				Help: "Nikon list API URL (set automatically by `rclone config`)",
+			},
+			{
+				Name: "list_headers",
+				Help: "Extra list API request headers as JSON (set automatically by `rclone config`)",
+			},
+			{
+				Name: "list_body",
+				Help: "Base list API request body as JSON (set automatically by `rclone config`)",
+			},
+			{
+				Name:    "token_expiry",
+				Help:    "Access token expiry as Unix timestamp (set automatically)",
+				Default: "0",
+			},
+			{
+				Name:    "cache_ttl_s",
+				Help:    "How long (seconds) to cache the image listing before re-fetching",
+				Default: "300",
+			},
+		},
+	})
+}
+
+// configFunc is called by `rclone config` and `rclone config reconnect`.
+// It opens a browser window for the user to log in and captures credentials.
+func configFunc(ctx context.Context, name string, m configmap.Mapper, config fs.ConfigIn) (*fs.ConfigOut, error) {
+	switch config.State {
+	case "":
+		return fs.ConfigConfirm("auth", true,
+			"config_browser",
+			"This will open a Chrome browser window so you can log in to Nikon Imaging Cloud.\nProceed?")
+
+	case "auth":
+		if config.Result != "true" {
+			return nil, fmt.Errorf("auth cancelled")
+		}
+		captured, err := BrowserCapture(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := saveAuth(m, captured); err != nil {
+			return nil, fmt.Errorf("saving credentials: %w", err)
+		}
+		return fs.ConfigGoto("done")
+
+	case "done":
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unknown config state %q", config.State)
+}
+
+// Options holds the backend's persisted configuration.
+type Options struct {
+	AccessToken   string `config:"access_token"`
+	RefreshToken  string `config:"refresh_token"`
+	TokenEndpoint string `config:"token_endpoint"`
+	ClientID      string `config:"client_id"`
+	ListURL       string `config:"list_url"`
+	ListHeaders   string `config:"list_headers"`
+	ListBody      string `config:"list_body"`
+	TokenExpiry   int64  `config:"token_expiry"`
+	CacheTTLS     int    `config:"cache_ttl_s"`
+}
+
+// Fs represents the Nikon Imaging Cloud filesystem.
+type Fs struct {
+	name     string
+	root     string
+	opt      Options
+	m        configmap.Mapper
+	mu       sync.Mutex
+	items    []nikonItem
+	cachedAt time.Time
+	features *fs.Features
+
+	// Parsed once from opt.ListHeaders / opt.ListBody.
+	listHeaders map[string]string
+	listBody    map[string]interface{}
+}
+
+// Object is one file in the virtual YYYY/MM/DD tree.
+type Object struct {
+	fs     *Fs
+	remote string // path relative to f.root, e.g. "2024/06/28/DSC_0001.NEF"
+	item   nikonItem
+}
+
+// nikonItem is the shape of one entry in item_info.item_list from the API.
+type nikonItem struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	FileURL   string `json:"original_file_url"`
+	FileSize  int64  `json:"original_file_size"`
+	Extension string `json:"file_extension"`
+	Device    string `json:"device_name"`
+	ShootDate string `json:"shooting_date"`
+	UploadDate string `json:"upload_date"`
+}
+
+// ------------------------------------------------------------
+// Construction
+// ------------------------------------------------------------
+
+// NewFs creates a new Fs for the given root.
+func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, error) {
+	opt := new(Options)
+	if err := configstruct.Set(m, opt); err != nil {
+		return nil, err
+	}
+
+	f := &Fs{
+		name: name,
+		root: strings.Trim(root, "/"),
+		opt:  *opt,
+		m:    m,
+	}
+
+	if err := f.parseStoredJSON(); err != nil {
+		return nil, err
+	}
+
+	f.features = (&fs.Features{
+		ReadMimeType: true,
+	}).Fill(ctx, f)
+
+	return f, nil
+}
+
+// parseStoredJSON decodes the JSON blobs stored in Options.
+func (f *Fs) parseStoredJSON() error {
+	f.listHeaders = make(map[string]string)
+	if f.opt.ListHeaders != "" {
+		if err := json.Unmarshal([]byte(f.opt.ListHeaders), &f.listHeaders); err != nil {
+			return fmt.Errorf("parsing stored list_headers: %w", err)
+		}
+	}
+
+	f.listBody = make(map[string]interface{})
+	if f.opt.ListBody != "" {
+		if err := json.Unmarshal([]byte(f.opt.ListBody), &f.listBody); err != nil {
+			return fmt.Errorf("parsing stored list_body: %w", err)
+		}
+	}
+	return nil
+}
+
+// ------------------------------------------------------------
+// fs.Info
+// ------------------------------------------------------------
+
+func (f *Fs) Name() string             { return f.name }
+func (f *Fs) Root() string             { return f.root }
+func (f *Fs) String() string           { return fmt.Sprintf("Nikon:%s", f.root) }
+func (f *Fs) Precision() time.Duration { return time.Second }
+func (f *Fs) Hashes() hash.Set         { return hash.Set(hash.None) }
+func (f *Fs) Features() *fs.Features   { return f.features }
+
+// ------------------------------------------------------------
+// Token management
+// ------------------------------------------------------------
+
+func (f *Fs) ensureToken(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if time.Now().Unix() < f.opt.TokenExpiry-60 {
+		return nil
+	}
+
+	newToken, err := refreshAccessToken(ctx, f.m, &f.opt)
+	if err != nil {
+		return err
+	}
+	f.opt.AccessToken = newToken
+	return nil
+}
+
+// ------------------------------------------------------------
+// API listing
+// ------------------------------------------------------------
+
+const pageSize = 20
+
+func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
+	body := make(map[string]interface{}, len(f.listBody)+2)
+	for k, v := range f.listBody {
+		body[k] = v
+	}
+	body["offset"] = offset
+	body["limit"] = pageSize
+
+	bodyJSON, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.opt.ListURL,
+		bytes.NewReader(bodyJSON))
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+	for k, v := range f.listHeaders {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("access_token", f.opt.AccessToken)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("nikon list request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("nikon API returned HTTP %d — token may be expired, run: rclone config reconnect <remote>:",
+			resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("nikon API returned HTTP %d", resp.StatusCode)
+	}
+
+	var payload struct {
+		ItemInfo struct {
+			ItemList []nikonItem `json:"item_list"`
+		} `json:"item_info"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decoding nikon response: %w", err)
+	}
+	return payload.ItemInfo.ItemList, nil
+}
+
+func (f *Fs) fetchAllItems(ctx context.Context) ([]nikonItem, error) {
+	var all []nikonItem
+	for offset := 1; ; offset += pageSize {
+		page, err := f.fetchPage(ctx, offset)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if len(page) < pageSize {
+			break
+		}
+	}
+	return all, nil
+}
+
+// fetchItems returns the cached item list, refreshing when the TTL has elapsed.
+func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	ttl := time.Duration(f.opt.CacheTTLS) * time.Second
+	if time.Since(f.cachedAt) < ttl && f.items != nil {
+		return f.items, nil
+	}
+
+	// Unlock temporarily while doing network I/O.
+	f.mu.Unlock()
+	if err := f.ensureToken(ctx); err != nil {
+		f.mu.Lock()
+		return nil, err
+	}
+	items, err := f.fetchAllItems(ctx)
+	f.mu.Lock()
+	if err != nil {
+		return nil, err
+	}
+	f.items = items
+	f.cachedAt = time.Now()
+	return f.items, nil
+}
+
+// ------------------------------------------------------------
+// Virtual path helpers
+// ------------------------------------------------------------
+
+var dateFmts = []string{
+	time.RFC3339,
+	"2006-01-02T15:04:05",
+	"2006-01-02 15:04:05",
+	"2006/01/02 15:04:05",
+	"2006-01-02",
+	"2006/01/02",
+}
+
+func parseNikonDate(s string) (time.Time, error) {
+	s = strings.TrimSpace(strings.Replace(s, "Z", "+00:00", 1))
+	for _, fmt := range dateFmts {
+		if t, err := time.Parse(fmt, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("cannot parse date %q", s)
+}
+
+func itemRemote(it nikonItem) string {
+	dateStr := it.ShootDate
+	if dateStr == "" {
+		dateStr = it.UploadDate
+	}
+	t, err := parseNikonDate(dateStr)
+	if err != nil {
+		return "unknown/" + it.Name
+	}
+	return t.Format("2006/01/02") + "/" + it.Name
+}
+
+func itemModTime(it nikonItem) time.Time {
+	dateStr := it.ShootDate
+	if dateStr == "" {
+		dateStr = it.UploadDate
+	}
+	t, err := parseNikonDate(dateStr)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// ------------------------------------------------------------
+// fs.Fs — listing
+// ------------------------------------------------------------
+
+// List returns directory entries for dir.
+// Virtual hierarchy: YYYY/MM/DD/filename (3 levels of date dirs + file leaves).
+func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
+	items, err := f.fetchItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Compute the absolute prefix we care about.
+	prefix := dir
+	if f.root != "" {
+		if dir == "" {
+			prefix = f.root
+		} else {
+			prefix = f.root + "/" + dir
+		}
+	}
+	if prefix != "" {
+		prefix += "/"
+	}
+
+	seen := make(map[string]bool)
+	var entries fs.DirEntries
+
+	for _, it := range items {
+		remote := itemRemote(it)
+
+		if prefix != "" && !strings.HasPrefix(remote, prefix) {
+			continue
+		}
+
+		// The portion of the path after prefix.
+		rel := remote[len(prefix):]
+		slash := strings.IndexByte(rel, '/')
+		if slash >= 0 {
+			// Intermediate directory.
+			dirName := rel[:slash]
+			dirEntry := path.Join(dir, dirName)
+			if !seen[dirEntry] {
+				seen[dirEntry] = true
+				entries = append(entries, fs.NewDir(dirEntry, time.Time{}))
+			}
+		} else {
+			// File at this level.
+			obj := &Object{
+				fs:     f,
+				remote: path.Join(dir, rel),
+				item:   it,
+			}
+			entries = append(entries, obj)
+		}
+	}
+
+	// If root is not empty but dir is, always succeed even on no results.
+	if len(entries) == 0 && (dir != "" || f.root != "") {
+		// Check whether any item falls within this prefix at all.
+		hasAny := false
+		for _, it := range items {
+			if prefix == "" || strings.HasPrefix(itemRemote(it)+"/", prefix) {
+				hasAny = true
+				break
+			}
+		}
+		if !hasAny {
+			return nil, fs.ErrorDirNotFound
+		}
+	}
+
+	return entries, nil
+}
+
+// NewObject finds the Object at remote or returns fs.ErrorObjectNotFound.
+func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+	items, err := f.fetchItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	want := remote
+	if f.root != "" {
+		want = f.root + "/" + remote
+	}
+
+	for _, it := range items {
+		if itemRemote(it) == want {
+			return &Object{fs: f, remote: remote, item: it}, nil
+		}
+	}
+	return nil, fs.ErrorObjectNotFound
+}
+
+// ------------------------------------------------------------
+// fs.Fs — read-only stubs
+// ------------------------------------------------------------
+
+func (f *Fs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	return nil, fs.ErrorPermissionDenied
+}
+
+func (f *Fs) Mkdir(ctx context.Context, dir string) error {
+	return fs.ErrorPermissionDenied
+}
+
+func (f *Fs) Rmdir(ctx context.Context, dir string) error {
+	return fs.ErrorPermissionDenied
+}
+
+// ------------------------------------------------------------
+// fs.Object
+// ------------------------------------------------------------
+
+func (o *Object) Fs() fs.Info        { return o.fs }
+func (o *Object) Remote() string      { return o.remote }
+func (o *Object) Size() int64         { return o.item.FileSize }
+func (o *Object) Storable() bool      { return true }
+
+func (o *Object) String() string {
+	if o == nil {
+		return "<nil>"
+	}
+	return o.remote
+}
+
+func (o *Object) Hash(ctx context.Context, t hash.Type) (string, error) {
+	return "", hash.ErrUnsupported
+}
+
+func (o *Object) ModTime(ctx context.Context) time.Time {
+	return itemModTime(o.item)
+}
+
+func (o *Object) SetModTime(ctx context.Context, modTime time.Time) error {
+	return fs.ErrorPermissionDenied
+}
+
+func (o *Object) MimeType(ctx context.Context) string {
+	return fs.MimeTypeFromName(o.item.Name)
+}
+
+// Open streams the object from its presigned URL, honouring Range/Seek options.
+func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.item.FileURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	for _, opt := range options {
+		switch x := opt.(type) {
+		case *fs.RangeOption:
+			headerKey, headerVal := x.Header()
+			req.Header.Set(headerKey, headerVal)
+		case *fs.SeekOption:
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", x.Offset))
+		default:
+			if opt.Mandatory() {
+				fs.Logf(o, "Unsupported mandatory option: %v", opt)
+			}
+		}
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("opening %s: %w", o.remote, err)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, o.remote)
+	}
+	return resp.Body, nil
+}
+
+func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
+	return fs.ErrorPermissionDenied
+}
+
+func (o *Object) Remove(ctx context.Context) error {
+	return fs.ErrorPermissionDenied
+}
+
+// ------------------------------------------------------------
+// Compile-time interface checks
+// ------------------------------------------------------------
+
+var (
+	_ fs.Fs        = &Fs{}
+	_ fs.Object    = &Object{}
+	_ fs.MimeTyper = &Object{}
+)
+
