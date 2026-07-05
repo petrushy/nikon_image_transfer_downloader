@@ -140,15 +140,20 @@ type Object struct {
 }
 
 // nikonItem is the shape of one entry in item_info.item_list from the API.
+//
+// The list API does NOT return a file size, so `size` is populated separately
+// via a HEAD request against the presigned FileURL (see populateSizes). It is
+// -1 while unknown, which rclone treats as "stream without a known length".
 type nikonItem struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	FileURL   string `json:"original_file_url"`
-	FileSize  int64  `json:"original_file_size"`
-	Extension string `json:"file_extension"`
-	Device    string `json:"device_name"`
-	ShootDate string `json:"shooting_date"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	FileURL    string `json:"original_file_url"`
+	Extension  string `json:"file_extension"`
+	Device     string `json:"device_name"`
+	ShootDate  string `json:"shooting_date"`
 	UploadDate string `json:"upload_date"`
+
+	size int64 // real byte size from HEAD; -1 if unknown
 }
 
 // ------------------------------------------------------------
@@ -176,6 +181,20 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.features = (&fs.Features{
 		ReadMimeType: true,
 	}).Fill(ctx, f)
+
+	// If the root points at an existing file (rather than a directory),
+	// rclone expects the Fs to be rooted at the parent and to report
+	// fs.ErrorIsFile so single-file operations (copy/cat) resolve correctly.
+	if f.root != "" {
+		if _, ok, err := f.findByAbsPath(ctx, f.root); err == nil && ok {
+			parent := path.Dir(f.root)
+			if parent == "." || parent == "/" {
+				parent = ""
+			}
+			f.root = parent
+			return f, fs.ErrorIsFile
+		}
+	}
 
 	return f, nil
 }
@@ -301,6 +320,61 @@ func (f *Fs) fetchAllItems(ctx context.Context) ([]nikonItem, error) {
 	return all, nil
 }
 
+// sizeWorkers bounds how many concurrent HEAD requests we issue when learning
+// file sizes, so a large library doesn't open hundreds of sockets at once.
+const sizeWorkers = 16
+
+// populateSizes fills in item.size for every item via a HEAD request against
+// its presigned FileURL. The list API omits file sizes entirely, so this is
+// the only way to report accurate sizes for `ls`, `copy` and `mount`. Failures
+// leave size at -1 (unknown), which rclone still streams correctly.
+func (f *Fs) populateSizes(ctx context.Context, items []nikonItem) {
+	sem := make(chan struct{}, sizeWorkers)
+	var wg sync.WaitGroup
+	for i := range items {
+		items[i].size = -1
+		if items[i].FileURL == "" {
+			continue
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(it *nikonItem) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if n, err := headContentLength(ctx, it.FileURL); err == nil {
+				it.size = n
+			}
+		}(&items[i])
+	}
+	wg.Wait()
+}
+
+// headContentLength issues a HEAD request and returns the Content-Length.
+func headContentLength(ctx context.Context, url string) (int64, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("HEAD %s: HTTP %d", url, resp.StatusCode)
+	}
+	if resp.ContentLength < 0 {
+		return 0, fmt.Errorf("HEAD %s: no Content-Length", url)
+	}
+	return resp.ContentLength, nil
+}
+
 // fetchItems returns the cached item list, refreshing when the TTL has elapsed.
 func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
 	f.mu.Lock()
@@ -318,6 +392,9 @@ func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
 		return nil, err
 	}
 	items, err := f.fetchAllItems(ctx)
+	if err == nil {
+		f.populateSizes(ctx, items)
+	}
 	f.mu.Lock()
 	if err != nil {
 		return nil, err
@@ -449,24 +526,35 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	return entries, nil
 }
 
-// NewObject finds the Object at remote or returns fs.ErrorObjectNotFound.
-func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
+// findByAbsPath looks up an item by its full virtual path (YYYY/MM/DD/name),
+// independent of f.root. ok is false when no item matches.
+func (f *Fs) findByAbsPath(ctx context.Context, abs string) (nikonItem, bool, error) {
 	items, err := f.fetchItems(ctx)
 	if err != nil {
-		return nil, err
+		return nikonItem{}, false, err
 	}
+	for _, it := range items {
+		if itemRemote(it) == abs {
+			return it, true, nil
+		}
+	}
+	return nikonItem{}, false, nil
+}
 
+// NewObject finds the Object at remote or returns fs.ErrorObjectNotFound.
+func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 	want := remote
 	if f.root != "" {
 		want = f.root + "/" + remote
 	}
-
-	for _, it := range items {
-		if itemRemote(it) == want {
-			return &Object{fs: f, remote: remote, item: it}, nil
-		}
+	it, ok, err := f.findByAbsPath(ctx, want)
+	if err != nil {
+		return nil, err
 	}
-	return nil, fs.ErrorObjectNotFound
+	if !ok {
+		return nil, fs.ErrorObjectNotFound
+	}
+	return &Object{fs: f, remote: remote, item: it}, nil
 }
 
 // ------------------------------------------------------------
@@ -491,7 +579,7 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 
 func (o *Object) Fs() fs.Info        { return o.fs }
 func (o *Object) Remote() string      { return o.remote }
-func (o *Object) Size() int64         { return o.item.FileSize }
+func (o *Object) Size() int64         { return o.item.size }
 func (o *Object) Storable() bool      { return true }
 
 func (o *Object) String() string {

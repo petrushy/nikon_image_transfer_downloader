@@ -189,6 +189,10 @@ the grand total, so iterate until a short window. Each item in `item_list`
 
 Note: `original_file_size` / `image_size` (seen in the JS bundle) are **not**
 present in the live list response, so size-based checks must be optional.
+**To obtain a real size**, issue an HTTP `HEAD` against `original_file_url`: the
+presigned CloudFront URLs return `Content-Length` and `Accept-Ranges: bytes`
+(confirmed live 2026-07-05). The rclone backend (§11) uses this to report sizes
+and to support ranged/random-access reads for `mount`.
 
 ## 7. Application behaviour
 
@@ -518,16 +522,185 @@ Supported keys correspond to the §4 environment variables:
   `original_file_url`/`thumbnail_file_url` present; `original_file_size` is
   **absent** from the list response (see §6).
 - ✅ Refresh tokens **rotate** — persist the new one each refresh (see §4).
+- ✅ **End-to-end download confirmed (2026-07-05)** via the rclone backend
+  (§11): `GET original_file_url` returns the full-resolution file byte-for-byte;
+  `HEAD` returns `Content-Length` + `Accept-Ranges: bytes`; ranged/seek reads
+  work (verified through a FUSE mount). Presigned URLs are refreshed on every
+  list call and are valid well beyond a single listing window.
 
 **Still open:**
 1. `file_format_id_list` id values (RAW vs JPEG) and `device_id` format — to
    enable server-side filtering instead of client-side category matching.
-2. **End-to-end download not yet exercised**: listing/paging/auth are verified
-   against the live account (211 images), but no `original_file_url` has been
-   downloaded yet, so file integrity / presigned-URL expiry are unconfirmed.
+2. Exact presigned-URL lifetime (only known to comfortably exceed a listing
+   window; the URL policy embeds a `DateLessThan` epoch if precision is needed).
 3. Rate limits / throttling thresholds for bulk download of all items.
 
-## 11. Legal / ToS note
+## 11. rclone backend — mount Nikon Imaging Cloud as a folder (independent Go implementation)
+
+This section specifies a **second, independent** implementation of the same
+capability as a custom [rclone](https://rclone.org) backend, so the cloud can be
+**listed, downloaded, and mounted as a normal filesystem**. It reuses the API
+findings above (§4–§6) but shares **no code** with the Python tool. It is
+sufficient to rewrite the backend from scratch.
+
+### 11.1 Goal & rationale
+
+- Present the cloud transfers as a read-only virtual filesystem in a
+  `YYYY/MM/DD/<filename>` layout, browsable and mountable (`rclone mount`).
+- rclone is preferred over a hand-rolled FUSE layer because it provides the
+  mount/VFS layer, ranged streaming, listing/caching, and config/secret plumbing
+  for free. The only custom code is the ~2-file backend below.
+- **Read-only, download-only**, matching §1/§7: no create/update/delete.
+
+### 11.2 Module, dependencies, build
+
+- A standalone Go module (observed path `github.com/sepehy/rclone-nikon-backend`)
+  producing a `rclone-nikon` binary. `main` is a normal rclone entrypoint
+  (`cmd.Main()`) that blank-imports the backend package so its `init()` runs
+  `fs.Register`, plus `backend/all` and `cmd/all` for the standard rclone
+  commands (`mount`, `copy`, `lsf`, `config`, …).
+- Key deps: `github.com/rclone/rclone` (pinned in `go.mod`) and
+  `github.com/chromedp/chromedp` (+ `cdproto/network`, `cdproto/page`) for the
+  browser login.
+- **Plain build** (list/copy, no mount): `go build -o rclone-nikon .`
+- **Mount build**: compile with `-tags cmount` against a FUSE provider. On macOS
+  use [fuse-t](https://www.fuse-t.org) (`brew install fuse-t`) and pass its CGO
+  flags:
+  ```sh
+  CGO_CFLAGS="-I/usr/local/include/fuse/fuse" \
+  CGO_LDFLAGS="-L/usr/local/lib -lfuse-t -Wl,-rpath,/usr/local/lib" \
+    go build -tags cmount -o rclone-nikon .
+  ```
+  On Linux build `-tags cmount` against libfuse.
+
+### 11.3 Backend registration & options
+
+Register via `fs.Register(&fs.RegInfo{...})` with `Name: "nikon"`, a `NewFs`
+constructor, and a `Config` callback (§11.4). Persisted options (all set
+automatically by `config`, so most are not user-facing):
+
+| Option | Purpose |
+|--------|---------|
+| `access_token` | Current OIDC access token (sensitive). |
+| `refresh_token` | OIDC refresh token, **rotated** on each refresh (sensitive). |
+| `token_endpoint` | Keycloak token URL captured at login. |
+| `client_id` | OIDC client id (`c0004`). |
+| `list_url` | Captured `/bff/transfer/list` URL to replay. |
+| `list_headers` | Captured request headers (JSON), minus volatile ones. |
+| `list_body` | Captured base request body (JSON) — `country`, filters, etc. |
+| `token_expiry` | Access-token expiry as a Unix timestamp. |
+| `cache_ttl_s` | Seconds to cache the listing before re-fetching (default 300). |
+
+### 11.4 Config flow — browser login & capture (auth)
+
+`config` (and `config reconnect`) runs a small state machine: confirm → open
+browser → capture → save. Capture mirrors §4 Option 1 but in Go via chromedp:
+
+1. Launch a **visible** Chrome (`headless=false`) with a browser-like
+   `User-Agent` (§3 UA gating) and navigate to
+   `https://imagingcloud.nikon.com/transfer/list/`.
+2. **Before page scripts run**, inject a capture script
+   (`page.AddScriptToEvaluateOnNewDocument`) that wraps `fetch`/`XMLHttpRequest`
+   and stashes any `openid-connect/token` **response** into `window.name` (so it
+   survives cross-origin redirects back from the account domain).
+3. Concurrently, subscribe to CDP `network` events to capture: the live
+   `/bff/transfer/list` request (URL + headers + body), the `access_token`
+   request header, the OIDC `token_endpoint`, and `client_id` (from the token
+   request form).
+4. Poll an extraction script that scans `localStorage`/`sessionStorage` (and the
+   `window.name` stash) for any object carrying both `access_token` and
+   `refresh_token`.
+5. Capture is **complete** once both an access token and refresh token are known.
+   Persist everything via the configmap (§11.3). Fall back to sensible defaults
+   (default list body with `country` from the JWT `countryCode` claim, default
+   token endpoint/client id) if any capture is missing.
+
+Timeout ~5 min waiting for the user to finish login. Volatile headers
+(`access_token`, `content-length`, `host`, `cookie`) are stripped before saving
+`list_headers`.
+
+### 11.5 Virtual filesystem model
+
+- The API has no directories; the backend **synthesises** a `YYYY/MM/DD` tree
+  from each item's `shooting_date` (falling back to `upload_date`, else an
+  `unknown/` bucket). Leaf name = the item's `name` (e.g. `_NZF5080.NEF`).
+- `List(dir)` computes the absolute prefix (`root` + `dir`), then walks the
+  cached item list emitting: intermediate `fs.Dir` entries for the next path
+  segment, or `fs.Object` leaves when the remainder has no `/`. De-duplicate
+  directory entries. Return `fs.ErrorDirNotFound` when a non-root prefix matches
+  nothing.
+- `NewObject(remote)` resolves an item by exact absolute path.
+- **`NewFs` must detect a file root**: if the root path matches an item exactly,
+  re-root the `Fs` at the parent directory and return `fs.ErrorIsFile` — required
+  for single-file `copy`/`cat` to work.
+
+### 11.6 Listing, sizing, caching
+
+- **Paging** (§6): POST `list_url` with the captured base body, overriding
+  `offset`/`limit`. Start `offset=1`, step by `limit` (20), stop on a short/empty
+  window. Send `Content-Type: application/json`, the browser UA, captured
+  headers, and the `access_token` header. HTTP 401/403 ⇒ surface a
+  "run `config reconnect`" error.
+- **Sizing** (§6 note): the list response has no size, so after fetching all
+  items issue **bounded-concurrency `HEAD`** requests (e.g. 16 workers) against
+  each `original_file_url` and record `Content-Length`. `Object.Size()` returns
+  that value, or **`-1`** (unknown ⇒ rclone streams) on failure.
+- **Caching**: hold the full item list (with sizes) for `cache_ttl_s` seconds
+  behind a mutex; perform network I/O with the lock released. This bounds both
+  API calls and HEAD storms, and keeps `Size()` cheap.
+
+### 11.7 Object read (download)
+
+- `Open(options...)` does `GET original_file_url` with the browser UA and
+  translates rclone's `RangeOption`/`SeekOption` into a `Range` header.
+  Accept 200 and 206. This gives correct whole-file **and** random-access reads,
+  which is what `mount` needs for photo apps that read headers/chunks.
+- No hashes are available ⇒ `Hashes() = hash.None`, `Hash() = ErrForUnsupported`.
+- `ModTime` from `shooting_date`/`upload_date`; `MimeType` from the filename.
+
+### 11.8 Token management
+
+- Before each list/refresh cycle, if `now >= token_expiry - 60s`, call the OIDC
+  **refresh-token grant** (`grant_type=refresh_token`, `refresh_token`,
+  `client_id`) at `token_endpoint`. On success persist the new `access_token`,
+  `token_expiry`, and — because **refresh tokens rotate** (§4) — the new
+  `refresh_token`.
+- Missing OIDC fields, or an `invalid_grant` / non-200 response, ⇒ a clear
+  "run `rclone config reconnect <remote>:`" error (the SSO session has expired).
+
+### 11.9 rclone interfaces to implement
+
+- `fs.Fs`: `Name`, `Root`, `String`, `Precision` (1 s), `Hashes`, `Features`
+  (`ReadMimeType: true`), `List`, `NewObject`; read-only stubs `Put`/`Mkdir`/
+  `Rmdir` ⇒ `fs.ErrorPermissionDenied`.
+- `fs.Object`: `Fs`, `Remote`, `Size`, `ModTime`, `Storable`, `String`, `Hash`,
+  `Open`; read-only stubs `Update`/`Remove`/`SetModTime`.
+- `fs.MimeTyper`: `MimeType`.
+- Keep compile-time assertions (`var _ fs.Fs = &Fs{}`, etc.).
+
+### 11.10 Usage
+
+```sh
+rclone-nikon config create mynikon nikon      # browser login
+rclone-nikon config reconnect mynikon:        # re-login when refresh token expires
+rclone-nikon lsf   mynikon:                    # browse the date tree
+rclone-nikon copy  mynikon:2026/07/04/ ./out/  # download a day
+mkdir -p ~/NikonCloud
+rclone-nikon mount mynikon: ~/NikonCloud \
+  --read-only --dir-cache-time 10m --vfs-cache-mode minimal
+```
+
+### 11.11 Known constraints
+
+- **Refresh-token expiry**: when the Keycloak SSO session ends, refresh fails
+  with `invalid_grant`; the user must `config reconnect`.
+- **Presigned-URL expiry**: URLs are short-lived; the item cache must stay within
+  their validity window (they refresh on every list call, so `cache_ttl_s` well
+  below their lifetime is safe).
+- **UA/region gating** (§3) applies identically to this backend.
+- Read-only by design; write operations return `fs.ErrorPermissionDenied`.
+
+## 12. Legal / ToS note
 
 This uses undocumented, unsupported endpoints. Intended scope is a user downloading
 **their own** images from **their own** account for personal backup. Automated access
