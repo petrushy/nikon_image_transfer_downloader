@@ -241,6 +241,10 @@ func BrowserCapture(ctx context.Context) (*capturedAuth, error) {
 			return nil, ctx.Err()
 		case <-state.done:
 			fmt.Fprintln(os.Stderr, "Login detected — credentials captured.")
+			// Tokens usually arrive before the app fires its /bff/transfer/list
+			// request. Give that request a short grace window so we replay the
+			// real captured template instead of falling back to defaults.
+			state.awaitListTemplate(chromedpCtx, 8*time.Second)
 			return state.auth(), nil
 		case <-time.After(2 * time.Second):
 		}
@@ -445,6 +449,26 @@ func (s *browserCaptureState) readyLocked() {
 	}
 }
 
+// awaitListTemplate blocks until the /bff/transfer/list request template (URL and
+// body) has been captured, or the grace window / context elapses. It lets the
+// caller replay the real request rather than falling back to hardcoded defaults.
+func (s *browserCaptureState) awaitListTemplate(ctx context.Context, d time.Duration) {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		got := s.listURL != "" && len(s.listBody) > 0
+		s.mu.Unlock()
+		if got {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
 func (s *browserCaptureState) note(key, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -640,6 +664,10 @@ func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) (
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return "", fmt.Errorf("decoding token response: %w", err)
+	}
+	if payload.AccessToken == "" {
+		return "", fmt.Errorf(
+			"token refresh: response had no access_token — run: rclone config reconnect <remote>:")
 	}
 
 	expiry := time.Now().Unix() + payload.ExpiresIn

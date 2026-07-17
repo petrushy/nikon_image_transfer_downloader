@@ -123,6 +123,7 @@ type Fs struct {
 	opt      Options
 	m        configmap.Mapper
 	mu       sync.Mutex
+	fetchMu  sync.Mutex // serialises cache refills so concurrent callers don't stampede
 	items    []nikonItem
 	cachedAt time.Time
 	features *fs.Features
@@ -377,31 +378,52 @@ func headContentLength(ctx context.Context, url string) (int64, error) {
 
 // fetchItems returns the cached item list, refreshing when the TTL has elapsed.
 func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	ttl := time.Duration(f.opt.CacheTTLS) * time.Second
-	if time.Since(f.cachedAt) < ttl && f.items != nil {
-		return f.items, nil
-	}
 
-	// Unlock temporarily while doing network I/O.
+	f.mu.Lock()
+	if time.Since(f.cachedAt) < ttl && f.items != nil {
+		items := f.items
+		f.mu.Unlock()
+		return items, nil
+	}
 	f.mu.Unlock()
+
+	// Serialise refills: only one goroutine hits the network for a cold or
+	// expired cache; the rest wait here and pick up the freshly filled cache.
+	f.fetchMu.Lock()
+	defer f.fetchMu.Unlock()
+
+	// Re-check: another goroutine may have refilled while we waited.
+	f.mu.Lock()
+	if time.Since(f.cachedAt) < ttl && f.items != nil {
+		items := f.items
+		f.mu.Unlock()
+		return items, nil
+	}
+	f.mu.Unlock()
+
 	if err := f.ensureToken(ctx); err != nil {
-		f.mu.Lock()
 		return nil, err
 	}
 	items, err := f.fetchAllItems(ctx)
-	if err == nil {
-		f.populateSizes(ctx, items)
-	}
-	f.mu.Lock()
 	if err != nil {
 		return nil, err
 	}
+	f.populateSizes(ctx, items)
+
+	f.mu.Lock()
 	f.items = items
 	f.cachedAt = time.Now()
-	return f.items, nil
+	f.mu.Unlock()
+	return items, nil
+}
+
+// invalidateCache forces the next fetchItems to re-fetch from the API, used to
+// re-resolve short-lived presigned URLs after a mounted read fails.
+func (f *Fs) invalidateCache() {
+	f.mu.Lock()
+	f.cachedAt = time.Time{}
+	f.mu.Unlock()
 }
 
 // ------------------------------------------------------------
@@ -606,10 +628,34 @@ func (o *Object) MimeType(ctx context.Context) string {
 }
 
 // Open streams the object from its presigned URL, honouring Range/Seek options.
+//
+// Presigned CloudFront URLs are short-lived, but a mount can hold an Object far
+// longer than that (Finder/VFS caching), so the captured URL may have expired by
+// the time the user reads the file. On an auth/not-found status we invalidate the
+// listing cache, re-resolve this item to a fresh URL and retry once.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.item.FileURL, nil)
+	body, status, err := o.get(ctx, o.item.FileURL, options...)
+	if err == nil {
+		return body, nil
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound {
+		if fresh, ok := o.fs.freshURL(ctx, o.remote); ok && fresh != o.item.FileURL {
+			body, _, retryErr := o.get(ctx, fresh, options...)
+			if retryErr == nil {
+				o.item.FileURL = fresh
+				return body, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+// get issues the ranged GET against url. On an HTTP error it returns the status
+// code (0 for transport errors) so the caller can decide whether to re-resolve.
+func (o *Object) get(ctx context.Context, url string, options ...fs.OpenOption) (io.ReadCloser, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
@@ -629,13 +675,28 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s: %w", o.remote, err)
+		return nil, 0, fmt.Errorf("opening %s: %w", o.remote, err)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		resp.Body.Close()
-		return nil, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, o.remote)
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, o.remote)
 	}
-	return resp.Body, nil
+	return resp.Body, resp.StatusCode, nil
+}
+
+// freshURL invalidates the listing cache and re-resolves remote (relative to
+// f.root) to its current presigned URL.
+func (f *Fs) freshURL(ctx context.Context, remote string) (string, bool) {
+	abs := remote
+	if f.root != "" {
+		abs = f.root + "/" + remote
+	}
+	f.invalidateCache()
+	it, ok, err := f.findByAbsPath(ctx, abs)
+	if err != nil || !ok {
+		return "", false
+	}
+	return it.FileURL, true
 }
 
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
