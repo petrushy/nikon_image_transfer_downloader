@@ -13,7 +13,8 @@ drive in Finder. It needs macOS 13 or later, but not FUSE, Chrome or the command
    `Image Transfer for Nikon` in your home folder.
 3. Copy the photos you want to keep. Nikon deletes them after about 30 days.
 
-The menu has Connect, Disconnect, Open in Finder and Log In. Next time, the app
+The menu has Connect, Disconnect, Open in Finder and Log In. While connected, it also
+shows how many files are on the drive. Next time, the app
 connects by itself if the login is still valid.
 
 **Staying logged in:** Nikon ends a login after 60 minutes without renewal. The app
