@@ -47,7 +47,14 @@ class NikonCloudClient:
         ``offset=1``; ``offset=0`` gives HTTP 500). ``limit`` is the window
         size, so the next window starts at ``offset + limit``.
         """
-        body = {**self._session.list_body, "offset": offset, "limit": limit}
+        body = {
+            # Now required by the API (seen Dec 2026); without it the request
+            # fails with HTTP 400 (E01_9001). Older saved sessions lack it.
+            "upload_source_id_list": [],
+            **self._session.list_body,
+            "offset": offset,
+            "limit": limit,
+        }
         headers = {
             "Content-Type": "application/json",
             "User-Agent": DEFAULT_USER_AGENT,
@@ -59,7 +66,13 @@ class NikonCloudClient:
         )
         if resp.status_code in (401, 403):
             raise Unauthorized(f"API returned HTTP {resp.status_code}")
-        resp.raise_for_status()
+        if resp.is_error:
+            raise httpx.HTTPStatusError(
+                f"Nikon API returned HTTP {resp.status_code}: "
+                f"{resp.text[:512]}",
+                request=resp.request,
+                response=resp,
+            )
 
         # The image array is nested: response -> item_info -> item_list.
         payload = resp.json()
