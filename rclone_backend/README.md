@@ -71,13 +71,23 @@ mkdir -p ~/NikonCloud
   --read-only --dir-cache-time 10m --vfs-cache-mode minimal
 ```
 
+The volume is named "Nikon Image Transfer"; use `--volname` to change it.
+
+With fuse-t, Finder's sidebar shows `fuse-t` rather than the volume name. To change
+that too, use fuse-t's SMB mode, which accepts a custom name (no spaces). These
+options are specific to fuse-t and do not work with macFUSE:
+
+```sh
+  -o backend=smb -o location=Nikon-Image-Transfer
+```
+
 If listing fails with `token refresh HTTP 400: invalid_grant`, the stored refresh
 token has expired — run `rclone config reconnect mynikon:` to log in again.
 
 ## Tests
 
 ```sh
-go test ./backend/nikon/
+go test ./...
 ```
 
 ## Developer guide
@@ -87,6 +97,7 @@ go test ./backend/nikon/
 | File | Responsibility |
 |------|----------------|
 | `rclone.go` | `main` — a normal rclone binary that blank-imports the Nikon backend so `fs.Register` runs. |
+| `mount_name.go` | Default volume name for mounted Nikon remotes. |
 | `backend/nikon/nikon.go` | The backend proper: option/registration, the `fs.Fs` and `fs.Object` implementations, listing, the virtual date tree, sizing, downloads. |
 | `backend/nikon/auth.go` | Browser login (chromedp), token/session capture, and OIDC refresh. |
 | `backend/nikon/*_test.go` | Unit tests (header sanitising, capture-state readiness, HEAD sizing). |

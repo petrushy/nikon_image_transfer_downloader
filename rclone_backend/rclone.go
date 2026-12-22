@@ -11,5 +11,6 @@ import (
 )
 
 func main() {
+	setDefaultVolumeName()
 	cmd.Main()
 }
