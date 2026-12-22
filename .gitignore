@@ -30,3 +30,6 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Built rclone backend binary
+/rclone_backend/rclone-nikon
