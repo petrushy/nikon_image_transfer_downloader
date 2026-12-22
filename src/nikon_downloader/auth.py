@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import httpx
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import async_playwright
 
 log = logging.getLogger(__name__)
@@ -49,6 +50,10 @@ LOGIN_TIMEOUT = 300
 
 class AuthError(Exception):
     """Raised when login or token capture fails."""
+
+
+class BrowserMissing(AuthError):
+    """Raised when Playwright's Chromium has not been installed."""
 
 
 class RefreshUnavailable(Exception):
@@ -140,7 +145,16 @@ class BrowserAuthenticator:
         token_ready = asyncio.Event()
 
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=self.headless)
+            try:
+                browser = await pw.chromium.launch(headless=self.headless)
+            except PlaywrightError as exc:
+                if "Executable doesn't exist" not in str(exc):
+                    raise
+                raise BrowserMissing(
+                    "The login browser is not installed. Run this once, then "
+                    "try again:\n\n    uv run playwright install chromium\n\n"
+                    "(Leave out `uv run` if you installed with pip.)"
+                ) from exc
             context = await browser.new_context(user_agent=self.user_agent)
             page = await context.new_page()
 
