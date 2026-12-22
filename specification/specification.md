@@ -574,7 +574,7 @@ sufficient to rewrite the backend from scratch.
   CGO_LDFLAGS="-L/usr/local/lib -lfuse-t -Wl,-rpath,/usr/local/lib" \
     go build -tags cmount -o rclone-nikon .
   ```
-  On Linux build `-tags cmount` against libfuse.
+  On Linux the plain build already includes rclone's native `mount` (needs fuse3).
 
 ### 11.3 Backend registration & options
 
@@ -659,7 +659,7 @@ Timeout ~5 min waiting for the user to finish login. Volatile headers
   Accept 200 and 206. This gives correct whole-file **and** random-access reads,
   which is what `mount` needs for photo apps that read headers/chunks.
 - No hashes are available ⇒ `Hashes() = hash.None`, `Hash() = ErrForUnsupported`.
-- `ModTime` from `shooting_date`/`upload_date`; `MimeType` from the filename.
+- `ModTime` from `shooting_date` (camera clock time, see §6)/`upload_date`; `MimeType` from the filename.
 
 ### 11.8 Token management
 
@@ -690,7 +690,7 @@ rclone-nikon lsf   mynikon:                    # browse the date tree
 rclone-nikon copy  mynikon:2026/07/04/ ./out/  # download a day
 mkdir -p ~/NikonCloud
 rclone-nikon mount mynikon: ~/NikonCloud \
-  --read-only --dir-cache-time 10m --vfs-cache-mode minimal
+  --read-only --dir-cache-time 1m --vfs-cache-mode full
 ```
 
 ### 11.11 Known constraints

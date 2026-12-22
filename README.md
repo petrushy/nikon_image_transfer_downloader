@@ -1,32 +1,28 @@
 # Nikon Imaging Cloud — Image Transfer Downloader
 
-One-way downloader / sync for images stored in **Nikon Imaging Cloud**.
-Logs in via your Nikon account, lists the images the cloud is holding, and
-downloads them to local disk in a `YYYY/MM/DD` folder layout. It never
-uploads, modifies, or deletes anything in the cloud.
+Get your own photos out of **Nikon Imaging Cloud** before they expire (Nikon
+keeps them for about 30 days). This repository has two independent tools. Both
+are read-only: they never upload, change or delete anything in the cloud.
 
-> **Unofficial API.** Nikon Imaging Cloud has no public API. This tool drives
-> the real web app with a browser and replays the requests it observes.
-> Endpoints are unofficial and may change without notice.
+| | **Downloader** (Python) | **Drive** (rclone backend, Go) |
+|---|---|---|
+| Use it to | Copy photos to your disk, once or continuously | Browse the cloud as a folder in Finder, or copy with rclone |
+| Command | `nikon-downloader` | `rclone-nikon` |
+| Keeps a local copy | Yes | Only if you copy the files |
+| Start here | [Quick start](#quick-start) below | [rclone_backend/README.md](rclone_backend/README.md) |
+
+They log in separately, so logging in to one does not log in the other.
+
+> **Unofficial API.** Nikon Imaging Cloud has no public API. These tools replay
+> the requests the web app makes, which may change without notice.
 > See [`specification/specification.md`](specification/specification.md).
 > Intended for downloading **your own** images from **your own** account.
 
----
+Photos must have reached the cloud first. If a list is empty, check
+[Nikon's site](https://imagingcloud.nikon.com/transfer/list/): if they are not
+there either, they are still on the camera or have expired.
 
-## How it works
-
-1. **Login (browser-assisted):** a real Chromium window opens; you log in to
-   your Nikon account normally. The tool intercepts the `access_token` the web
-   app uses and a sample API request, then calls the data API directly
-   from that point on.
-2. **Refresh:** the captured OIDC refresh token lets subsequent runs refresh
-   the access token without opening a browser again.
-3. **List & filter:** pages through the transfer endpoint, optionally filtered
-   by file type (RAW / JPEG), camera, or date range.
-4. **Download:** streams each image to `DEST/YYYY/MM/DD/<name>`, skipping
-   files already on disk (idempotent / resumable via a small manifest).
-5. **Sync mode:** polls the cloud on a configurable interval so new images are
-   grabbed automatically before they expire.
+The rest of this page covers the Python downloader.
 
 ---
 
@@ -38,6 +34,8 @@ Requires **Python 3.11+**.
 ### With uv (recommended)
 
 ```bash
+git clone https://github.com/petrushy/nikon_image_transfer_downloader.git
+cd nikon_image_transfer_downloader
 uv sync                              # create .venv and install all deps
 uv run playwright install chromium   # one-time: download the browser binary
 ```
@@ -59,18 +57,39 @@ playwright install chromium          # one-time: download the browser binary
 ## Quick start
 
 ```bash
-# 1. Log in (opens a Chromium window — complete login there)
+# 1. Log in (opens a Chromium window — complete login there; only needed again
+#    when the saved login expires)
 uv run nikon-downloader auth login
 
 # 2. See what's on the cloud
 uv run nikon-downloader list
 
-# 3. Download everything new
+# 3. Download everything new, to ./downloads/YYYY/MM/DD (change with --dest)
 uv run nikon-downloader download
 
 # 4. Keep syncing automatically (Ctrl-C to stop)
 uv run nikon-downloader sync
+
+# Or use the browser-based control panel instead
+uv run nikon-downloader ui
 ```
+
+---
+
+## How it works
+
+1. **Login (browser-assisted):** a real Chromium window opens; you log in to
+   your Nikon account normally. The tool intercepts the `access_token` the web
+   app uses and a sample API request, then calls the data API directly
+   from that point on.
+2. **Refresh:** the captured OIDC refresh token lets subsequent runs refresh
+   the access token without opening a browser again.
+3. **List & filter:** pages through the transfer endpoint, optionally filtered
+   by file type (RAW / JPEG), camera, or date range.
+4. **Download:** streams each image to `DEST/YYYY/MM/DD/<name>`, skipping
+   files already on disk (idempotent / resumable via a small manifest).
+5. **Sync mode:** polls the cloud on a configurable interval so new images are
+   grabbed automatically before they expire.
 
 ---
 
@@ -78,7 +97,8 @@ uv run nikon-downloader sync
 
 ### Credentials (username / password)
 
-Store credentials in a YAML file (default: `.env/login.txt`, git-ignored) or
+Optional: without them, you type your login in the browser window. To have it
+filled in for you, store credentials in a YAML file (default: `.env/login.txt`, git-ignored) or
 as environment variables. The YAML format:
 
 ```yaml
@@ -132,7 +152,7 @@ All environment variables override the config file:
 | `NIC_COUNTRY` | Country code |
 | `NIC_FILE_FORMAT` | File type filter (`all` / `raw` / `jpeg`) |
 | `NIC_POLL_INTERVAL` | Poll interval in seconds |
-| `NIC_STATE_DIR` | Where to store the session token + manifest (default: `.state`) |
+| `NIC_STATE_DIR` | Where to store the session token + manifest (default: `~/.nikon_transfer/state`) |
 | `NIC_HEADLESS` | Set to `1` to run the login browser headlessly |
 
 ### Precedence (highest wins)
@@ -172,7 +192,7 @@ nikon-downloader auth status    # show connection state and token expiry
 
 `auth login` opens a Chromium window to the Nikon login page. Complete the
 login there; the tool captures the session automatically and stores it in
-`.state/session.json`.
+`~/.nikon_transfer/state/session.json`.
 
 Example output of `auth status`:
 
@@ -455,6 +475,8 @@ downloads/
         _NZF5025.NEF.xmp
 ```
 
+Folder dates come from the camera's clock.
+
 ### State files
 
 | File | Contents |
@@ -464,6 +486,17 @@ downloads/
 
 Override the location with `NIC_STATE_DIR` if needed (e.g. to pin state to
 the project directory: `NIC_STATE_DIR=.state`).
+
+---
+
+## Troubleshooting
+
+| Problem | What to do |
+|---------|------------|
+| The list is empty | Check [Nikon's site](https://imagingcloud.nikon.com/transfer/list/). Photos may still be on the camera, or have expired. |
+| Asked to log in again | The saved login has expired. Run `nikon-downloader auth login`. |
+| `HTTP 400` with an `error_code` | Nikon has probably changed the API. Update to the latest version; if it persists, open an issue and include the error code. |
+| Photo in the wrong day's folder | Check the date and time set on the camera. |
 
 ---
 

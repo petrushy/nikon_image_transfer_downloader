@@ -1,0 +1,50 @@
+# Guide for coding agents
+
+Two independent, read-only tools for getting photos out of Nikon Imaging Cloud.
+They share **no code**, only the API described in `specification/specification.md`.
+
+| Path | What |
+|------|------|
+| `src/nikon_downloader/` | Python CLI, sync service and UI (`nikon-downloader`) |
+| `rclone_backend/` | Go rclone backend, built as `rclone-nikon` |
+| `specification/specification.md` | Reverse-engineered API and behaviour of both tools |
+
+## Commands
+
+```sh
+# Python (repo root)
+uv sync
+uv run nikon-downloader --help
+
+# Go (in rclone_backend/)
+go test ./...
+go vet . ./backend/nikon
+./build.sh            # macOS with mount support; needs fuse-t
+```
+
+There is no Python test suite yet, so check Python changes with `list` and
+`download --dest <temporary folder>`.
+
+## Rules
+
+- **Read-only.** Never add upload, modify or delete calls to Nikon.
+- **An API change usually affects both tools.** Fix both and update the spec.
+- **Never commit or print secrets**: tokens, `.env/`, `.state/`,
+  `~/.nikon_transfer/`, or `rclone config dump` output. Presigned
+  `original_file_url` values are secret too.
+- **Do not commit the `rclone-nikon` binary.**
+- **No fixes that require users to edit system files.**
+- Keep both READMEs in step with commands, options and defaults.
+
+## API pitfalls
+
+- `offset` is a 1-based item offset, and `limit` is at most 20.
+- `upload_source_id_list` is required; without it: HTTP 400, `E01_9001`.
+  Saved logins may hold an older request body, so add new required fields when
+  sending, not only at login.
+- `shooting_date` is the camera's clock time mislabelled as UTC. Ignore the
+  offset. `upload_date` has a correct offset.
+- The list has no file sizes; the Go backend gets them with `HEAD`.
+- Refresh tokens rotate: always save the new one, and never refresh the same
+  login from two places.
+- Access tokens last about 5 minutes; presigned URLs are short-lived as well.
