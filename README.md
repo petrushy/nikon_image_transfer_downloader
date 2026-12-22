@@ -11,8 +11,8 @@ tools and a Mac app. All are read-only: they never upload, change or delete anyt
 | Keeps a local copy | Yes | Only if you copy the files |
 | Start here | [Quick start](#quick-start) below | [rclone_backend/README.md](rclone_backend/README.md) |
 
-**On a Mac and prefer an app?** The menu bar app in
-[macos_app](macos_app/README.md) shows the cloud as a drive in Finder. It is an early
+**On a Mac and prefer an app?** The menu bar app
+[Image Transfer for Nikon](macos_app/README.md) shows the cloud as a drive in Finder. It is an early
 version that you currently have to build yourself.
 
 Each tool has its own login.

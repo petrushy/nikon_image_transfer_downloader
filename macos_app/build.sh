@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build "Nikon Image Transfer.app" in macos_app/build.
+# Build "Image Transfer for Nikon.app" in macos_app/build.
 #
 #   ./build.sh                                        for this Mac only
 #   SIGN_IDENTITY="Developer ID Application: …" ./build.sh   signed for others
@@ -8,14 +8,15 @@
 # Create the notary profile once with: xcrun notarytool store-credentials name
 set -e
 cd "$(dirname "$0")"
-APP="build/Nikon Image Transfer.app"
+APP="build/Image Transfer for Nikon.app"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 swift build -c release
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp Icon/AppIcon.icns "$APP/Contents/Resources/"
 cp Info.plist "$APP/Contents/"
-cp "$(swift build -c release --show-bin-path)/NikonImageTransfer" "$APP/Contents/MacOS/"
+cp "$(swift build -c release --show-bin-path)/ImageTransferForNikon" "$APP/Contents/MacOS/"
 OUT="$PWD/$APP/Contents/MacOS/nikon-drive"
 (cd ../rclone_backend && go build -trimpath -ldflags "-s -w" -o "$OUT" ./cmd/nikon-drive)
 

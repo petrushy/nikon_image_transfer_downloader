@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "NikonImageTransfer",
+    name: "ImageTransferForNikon",
     platforms: [.macOS(.v13)],
-    targets: [.executableTarget(name: "NikonImageTransfer")]
+    targets: [.executableTarget(name: "ImageTransferForNikon")]
 )

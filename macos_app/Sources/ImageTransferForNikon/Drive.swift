@@ -34,7 +34,7 @@ final class Drive: ObservableObject {
 
     /// Finder shows the folder's name as the name of the drive.
     let mountPoint = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Nikon Image Transfer")
+        .appendingPathComponent("Image Transfer for Nikon")
 
     private var process: Process?
     private var lastError = ""

@@ -9,7 +9,7 @@ struct Login {
 
     static let folder = FileManager.default
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("Nikon Image Transfer")
+        .appendingPathComponent("Image Transfer for Nikon")
     static let configFile = folder.appendingPathComponent("rclone.conf")
 
     static var exists: Bool { FileManager.default.fileExists(atPath: configFile.path) }

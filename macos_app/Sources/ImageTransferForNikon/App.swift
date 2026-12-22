@@ -1,12 +1,12 @@
 import SwiftUI
 
 @main
-struct NikonImageTransferApp: App {
+struct ImageTransferForNikonApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @ObservedObject private var drive = Drive.shared
 
     var body: some Scene {
-        MenuBarExtra("Nikon Image Transfer", systemImage: drive.state.icon) {
+        MenuBarExtra("Image Transfer for Nikon", systemImage: drive.state.icon) {
             Text(drive.state.label)
             Divider()
             switch drive.state {
