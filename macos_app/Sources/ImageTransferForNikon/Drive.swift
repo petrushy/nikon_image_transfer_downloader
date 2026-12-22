@@ -37,10 +37,11 @@ final class Drive: ObservableObject {
         .appendingPathComponent("Image Transfer for Nikon")
 
     private var process: Process?
+    private var disconnecting: Task<Void, Never>?
     private var lastError = ""
 
     func connect(openFinder: Bool) {
-        guard process == nil else { return }
+        guard process == nil, disconnecting == nil else { return }
         state = .connecting
         lastError = ""
         do {
@@ -53,14 +54,30 @@ final class Drive: ObservableObject {
         }
     }
 
+    /// Returns when the old drive is completely gone. Every connection uses the
+    /// same folder, so a late unmount would otherwise remove the next one.
     func disconnect() async {
+        if let disconnecting { return await disconnecting.value }
+        let task = Task {
+            await stop()
+            disconnecting = nil
+        }
+        disconnecting = task
+        await task.value
+    }
+
+    private func stop() async {
         if let process {
             state = .disconnecting
             self.process = nil
-            process.interrupt()
-            for _ in 0..<50 where process.isRunning { await pause(0.1) }
-            await forceUnmount()
-            if process.isRunning { process.terminate() }
+            // Unmount before stopping the helper: it would use `diskutil`, which
+            // can wait a long time for other apps. The helper stops by itself
+            // after a normal unmount, but does not notice a forced one.
+            await unmount()
+            for _ in 0..<10 where process.isRunning { await pause(0.1) }
+            if process.isRunning { process.interrupt() }
+            for _ in 0..<150 where process.isRunning { await pause(0.1) }
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
         }
         removeMountPoint()
         state = Login.exists ? .disconnected : .loggedOut
@@ -72,7 +89,7 @@ final class Drive: ObservableObject {
 
     /// Removes a mount left behind if the app did not quit normally.
     func cleanUpAfterCrash() async {
-        await forceUnmount()
+        await umount(["-f"])
         removeMountPoint()
     }
 
@@ -128,12 +145,21 @@ final class Drive: ObservableObject {
             if isMounted {
                 state = .connected
                 if openFinder { openInFinder() }
+                await watchMount(process)
                 return
             }
             await pause(0.1)
         }
         await disconnect()
         fail("Could not connect. \(lastError)")
+    }
+
+    /// The helper keeps running if something else forces the drive to unmount.
+    private func watchMount(_ process: Process) async {
+        while process === self.process {
+            if !isMounted { return await disconnect() }
+            await pause(2)
+        }
     }
 
     // MARK: - Mount point
@@ -151,13 +177,19 @@ final class Drive: ObservableObject {
         }
     }
 
-    private func forceUnmount() async {
+    private func unmount() async {
+        await umount([])
+        await umount(["-f"])  // in case files are open
+    }
+
+    private func umount(_ options: [String]) async {
         guard isMounted else { return }
         let umount = Process()
         umount.executableURL = URL(fileURLWithPath: "/sbin/umount")
-        umount.arguments = ["-f", mountPoint.path]
+        umount.arguments = options + [mountPoint.path]
         guard (try? umount.run()) != nil else { return }
         for _ in 0..<50 where umount.isRunning { await pause(0.1) }
+        if umount.isRunning { kill(umount.processIdentifier, SIGKILL) }
     }
 
     /// `rmdir` only removes an empty folder, so it cannot delete files.

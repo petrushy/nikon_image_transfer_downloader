@@ -21,9 +21,10 @@ OUT="$PWD/$APP/Contents/MacOS/nikon-drive"
 (cd ../rclone_backend && go build -trimpath -ldflags "-s -w" -o "$OUT" ./cmd/nikon-drive)
 
 if [ "$SIGN_IDENTITY" = "-" ]; then TIMESTAMP=--timestamp=none; else TIMESTAMP=--timestamp; fi
-codesign --force --options runtime $TIMESTAMP --sign "$SIGN_IDENTITY" "$OUT"
-codesign --force --options runtime $TIMESTAMP --sign "$SIGN_IDENTITY" "$APP"
-codesign --verify --strict --deep "$APP"
+# Full path, because conda installs another program called codesign.
+/usr/bin/codesign --force --options runtime $TIMESTAMP --sign "$SIGN_IDENTITY" "$OUT"
+/usr/bin/codesign --force --options runtime $TIMESTAMP --sign "$SIGN_IDENTITY" "$APP"
+/usr/bin/codesign --verify --strict --deep "$APP"
 
 if [ -n "$NOTARY_PROFILE" ]; then
   ditto -c -k --keepParent "$APP" build/upload.zip
