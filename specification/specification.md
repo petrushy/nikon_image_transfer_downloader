@@ -184,7 +184,7 @@ the grand total, so iterate until a short window. Each item in `item_list`
 | `thumbnail_file_status` | Thumbnail availability flag |
 | `device_name` | Camera that captured it, e.g. `NIKON Z f` |
 | `upload_date` | ISO-8601 w/ ms + offset, e.g. `...+02:00` |
-| `shooting_date` | ISO-8601 capture time (drives the YYYY/MM/DD layout) |
+| `shooting_date` | Camera clock time (drives the YYYY/MM/DD layout). **Mislabelled as UTC**: `11:05:14+00:00` means 11:05:14 on the camera, so ignore the offset |
 | `lifetime` | Remaining storing period in days (e.g. `29`) |
 | `picture_control_name` | Picture Control applied, e.g. `AUTO` |
 | `thirdpcs_transfer_status_list` | Per third-party-cloud transfer status |

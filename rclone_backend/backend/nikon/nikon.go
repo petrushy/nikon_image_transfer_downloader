@@ -455,12 +455,27 @@ func parseNikonDate(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("cannot parse date %q", s)
 }
 
-func itemRemote(it nikonItem) string {
-	dateStr := it.ShootDate
-	if dateStr == "" {
-		dateStr = it.UploadDate
+// itemDate returns the shooting date, falling back to the upload date.
+//
+// The API sends shooting_date as the camera's clock time mislabelled as UTC
+// (11:05:14+00:00 for a photo whose EXIF time is 11:05:14 local), so keep the
+// clock reading and treat it as local time. upload_date has a correct offset.
+func itemDate(it nikonItem) (time.Time, error) {
+	if it.ShootDate == "" {
+		return parseNikonDate(it.UploadDate)
 	}
-	t, err := parseNikonDate(dateStr)
+	t, err := parseNikonDate(it.ShootDate)
+	if err != nil {
+		return t, err
+	}
+	if _, offset := t.Zone(); offset == 0 {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
+	}
+	return t, nil
+}
+
+func itemRemote(it nikonItem) string {
+	t, err := itemDate(it)
 	if err != nil {
 		return "unknown/" + it.Name
 	}
@@ -468,11 +483,7 @@ func itemRemote(it nikonItem) string {
 }
 
 func itemModTime(it nikonItem) time.Time {
-	dateStr := it.ShootDate
-	if dateStr == "" {
-		dateStr = it.UploadDate
-	}
-	t, err := parseNikonDate(dateStr)
+	t, err := itemDate(it)
 	if err != nil {
 		return time.Time{}
 	}
