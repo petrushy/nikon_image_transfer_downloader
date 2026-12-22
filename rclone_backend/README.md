@@ -106,7 +106,7 @@ Config keys (all set automatically by `config`; see `backend/nikon/nikon.go`):
 ## Tests
 
 ```sh
-go test ./...
+go test -count=1 ./...   # -count=1: Go does not notice changes to openapi.yaml
 ```
 
 ## Developer guide

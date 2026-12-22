@@ -7,6 +7,7 @@ They share **no code**, only the API described in `specification/specification.m
 |------|------|
 | `src/nikon_downloader/` | Python CLI, sync service and UI (`nikon-downloader`) |
 | `rclone_backend/` | Go rclone backend, built as `rclone-nikon` |
+| `specification/openapi.yaml` | Formal description of the API, used by the tests |
 | `specification/specification.md` | Reverse-engineered API and behaviour of both tools |
 
 ## Commands
@@ -15,20 +16,23 @@ They share **no code**, only the API described in `specification/specification.m
 # Python (repo root)
 uv sync
 uv run nikon-downloader --help
+uv run pytest           # offline
+uv run pytest --live    # also checks the real API; read-only
 
 # Go (in rclone_backend/)
-go test ./...
+go test -count=1 ./...   # -count=1: Go does not notice changes to openapi.yaml
 go vet . ./backend/nikon
 ./build.sh            # macOS with mount support; needs fuse-t
 ```
 
-There is no Python test suite yet, so check Python changes with `list` and
-`download --dest <temporary folder>`.
+The Python tests only cover the API contract, so also check other Python changes
+with `list` and `download --dest <temporary folder>`.
 
 ## Rules
 
 - **Read-only.** Never add upload, modify or delete calls to Nikon.
-- **An API change usually affects both tools.** Fix both and update the spec.
+- **An API change usually affects both tools.** Update `specification/openapi.yaml`
+  first (tests in both languages read it), then fix both tools.
 - **Never commit or print secrets**: tokens, `.env/`, `.state/`,
   `~/.nikon_transfer/`, or `rclone config dump` output. Presigned
   `original_file_url` values are secret too.

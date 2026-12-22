@@ -127,6 +127,9 @@ NIC_DEST_DIR   # local destination root
 
 ## 6. Core endpoint: `POST /bff/transfer/list`
 
+The formal, tested description is [`openapi.yaml`](openapi.yaml). If the two differ,
+`openapi.yaml` is right.
+
 **Request body** (field names as observed):
 
 ```json

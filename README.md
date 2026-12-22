@@ -494,9 +494,30 @@ the project directory: `NIC_STATE_DIR=.state`).
 | Problem | What to do |
 |---------|------------|
 | The list is empty | Check [Nikon's site](https://imagingcloud.nikon.com/transfer/list/). Photos may still be on the camera, or have expired. |
+| "The login browser is not installed" | Run `uv run playwright install chromium` once. Updating the tool can make this necessary again. |
 | Asked to log in again | The saved login has expired. Run `nikon-downloader auth login`. |
 | `HTTP 400` with an `error_code` | Nikon has probably changed the API. Update to the latest version; if it persists, open an issue and include the error code. |
 | Photo in the wrong day's folder | Check the date and time set on the camera. |
+
+---
+
+## Checking the API
+
+[`specification/openapi.yaml`](specification/openapi.yaml) describes the parts of
+Nikon's API that these tools use. The tests compare both tools with it.
+
+```bash
+uv run pytest          # offline: do the tools match the description?
+uv run pytest --live   # does the real service still match it?
+```
+
+The live run is read-only. One check needs no login: it compares the description
+with the request Nikon's own web app sends, which shows new or removed fields. The
+others use your saved login and are skipped if you have none or no images are stored.
+
+When something changes, update `openapi.yaml` first. The offline tests then show
+what to fix in the Python tool, and `go test -count=1 ./...` in `rclone_backend/` does the
+same for the rclone backend.
 
 ---
 
