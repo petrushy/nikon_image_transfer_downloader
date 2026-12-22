@@ -198,7 +198,8 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 	f.startKeepAlive()
 
 	f.features = (&fs.Features{
-		ReadMimeType: true,
+		ReadMimeType:  true,
+		DirCacheFlush: f.invalidateCache,
 	}).Fill(ctx, f)
 
 	// If the root points at an existing file (rather than a directory),
@@ -305,7 +306,7 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 	}
 	req.Header.Set("access_token", f.accessToken())
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("nikon list request: %w", err)
 	}
@@ -353,11 +354,25 @@ const sizeWorkers = 16
 // populateSizes fills in item.size for every item via a HEAD request against
 // its presigned FileURL. The list API omits file sizes entirely, so this is
 // the only way to report accurate sizes for `ls`, `copy` and `mount`. Failures
-// leave size at -1 (unknown), which rclone still streams correctly.
+// leave size at -1 (unknown), which rclone still streams correctly. Sizes from
+// the previous listing are reused, as images in the cloud do not change.
 func (f *Fs) populateSizes(ctx context.Context, items []nikonItem) {
+	known := make(map[string]int64)
+	f.mu.Lock()
+	for _, it := range f.items {
+		if it.ID != "" && it.size >= 0 {
+			known[it.ID] = it.size
+		}
+	}
+	f.mu.Unlock()
+
 	sem := make(chan struct{}, sizeWorkers)
 	var wg sync.WaitGroup
 	for i := range items {
+		if size, ok := known[items[i].ID]; ok {
+			items[i].size = size
+			continue
+		}
 		items[i].size = -1
 		if items[i].FileURL == "" {
 			continue
@@ -386,7 +401,7 @@ func headContentLength(ctx context.Context, url string) (int64, error) {
 	}
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -435,6 +450,9 @@ func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
 		return nil, err
 	}
 	f.populateSizes(ctx, items)
+	if err := ctx.Err(); err != nil {
+		return nil, err // do not cache sizes that are missing only because of this
+	}
 
 	f.mu.Lock()
 	f.items = items
@@ -709,7 +727,7 @@ func (o *Object) get(ctx context.Context, url string, options ...fs.OpenOption) 
 		}
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("opening %s: %w", o.remote, err)
 	}
