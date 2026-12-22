@@ -650,7 +650,8 @@ Timeout ~5 min waiting for the user to finish login. Volatile headers
 - **Sizing** (§6 note): the list response has no size, so after fetching all
   items issue **bounded-concurrency `HEAD`** requests (e.g. 16 workers) against
   each `original_file_url` and record `Content-Length`. `Object.Size()` returns
-  that value, or **`-1`** (unknown ⇒ rclone streams) on failure.
+  that value, or **`-1`** (unknown ⇒ rclone streams) on failure. Known sizes are
+  reused when the listing is refreshed.
 - **Caching**: hold the full item list (with sizes) for `cache_ttl_s` seconds
   behind a mutex; perform network I/O with the lock released. This bounds both
   API calls and HEAD storms, and keeps `Size()` cheap.

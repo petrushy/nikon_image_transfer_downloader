@@ -200,6 +200,7 @@ The `/bff/transfer/list` response has **no size field**. `populateSizes` issues 
 bounded-concurrency (`sizeWorkers = 16`) `HEAD` against each presigned
 `original_file_url` to read `Content-Length`; the presigned CloudFront URLs
 support `HEAD` and `Accept-Ranges: bytes`. Failures leave `size = -1`.
+Known sizes are reused when the listing is refreshed, so only new images need a `HEAD`.
 
 ### Adding features
 

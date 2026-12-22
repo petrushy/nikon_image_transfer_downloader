@@ -660,7 +660,7 @@ func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) e
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", userAgent)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := httpClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("token refresh: %w", err)
 	}

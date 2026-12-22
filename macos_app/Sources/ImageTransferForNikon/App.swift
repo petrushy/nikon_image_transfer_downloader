@@ -6,8 +6,9 @@ struct ImageTransferForNikonApp: App {
     @ObservedObject private var drive = Drive.shared
 
     var body: some Scene {
-        MenuBarExtra("Image Transfer for Nikon", systemImage: drive.state.icon) {
+        MenuBarExtra("Image Transfer for Nikon", systemImage: drive.icon) {
             Text(drive.label)
+            if let copies = drive.copyStatus { Text(copies.label) }
             Divider()
             switch drive.state {
             case .loggedOut:
@@ -17,11 +18,14 @@ struct ImageTransferForNikonApp: App {
                 Button("Log In Again…") { LoginWindow.shared.show() }
             case .connected:
                 Button("Open in Finder") { drive.openInFinder() }
+                Button("Sync Now") { drive.syncNow() }.disabled(!drive.canSyncNow)
                 Button("Disconnect") { Task { await drive.disconnect() } }
             case .connecting, .disconnecting:
                 EmptyView()
             }
             Divider()
+            if drive.copySettings.enabled || drive.copyStatus != nil { Button("Show Copied Files") { drive.openCopies() } }
+            Button("Settings…") { SettingsWindow.shared.show() }.keyboardShortcut(",")
             Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
         }
     }
