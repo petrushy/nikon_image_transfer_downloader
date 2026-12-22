@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/backend/overview"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -30,6 +31,16 @@ func init() {
 		Description: "Nikon Imaging Cloud (read-only)",
 		NewFs:       NewFs,
 		Config:      configFunc,
+		// Without this rclone logs a "no overview data found" error on every
+		// run, since it only ships metadata for its own backends.
+		Overview: &overview.BackendConfig{
+			Backend:       "nikon",
+			Name:          "Nikon Imaging Cloud",
+			Tier:          "Tier 4",
+			DataIntegrity: "Other",
+			Features:      []string{"ReadMimeType"},
+			Precision:     int64(time.Second),
+		},
 		Options: fs.Options{
 			{
 				Name:      "access_token",
