@@ -1,8 +1,8 @@
 # Nikon Imaging Cloud — Image Transfer Downloader
 
 Get your own photos out of **Nikon Imaging Cloud** before they expire (Nikon
-keeps them for about 30 days). This repository has two independent tools. Both
-are read-only: they never upload, change or delete anything in the cloud.
+keeps them for about 30 days). This repository has two independent command line
+tools and a Mac app. All are read-only: they never upload, change or delete anything in the cloud.
 
 | | **Downloader** (Python) | **Drive** (rclone backend, Go) |
 |---|---|---|
@@ -11,7 +11,11 @@ are read-only: they never upload, change or delete anything in the cloud.
 | Keeps a local copy | Yes | Only if you copy the files |
 | Start here | [Quick start](#quick-start) below | [rclone_backend/README.md](rclone_backend/README.md) |
 
-They log in separately, so logging in to one does not log in the other.
+**On a Mac and prefer an app?** The menu bar app in
+[macos_app](macos_app/README.md) shows the cloud as a drive in Finder. It is an early
+version that you currently have to build yourself.
+
+Each tool has its own login.
 
 > **Unofficial API.** Nikon Imaging Cloud has no public API. These tools replay
 > the requests the web app makes, which may change without notice.
