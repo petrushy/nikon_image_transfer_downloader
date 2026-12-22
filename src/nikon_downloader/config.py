@@ -11,7 +11,7 @@ Settings are resolved from four sources (highest priority first):
   5. Built-in defaults
 
 See ``.env.example`` for the full list of environment variable keys.
-The ``nikon-transfer config set/get/show`` commands manage the JSON
+The ``nikon-downloader config set/get/show`` commands manage the JSON
 config file.
 """
 

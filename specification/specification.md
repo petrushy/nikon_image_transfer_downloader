@@ -127,6 +127,9 @@ NIC_DEST_DIR   # local destination root
 
 ## 6. Core endpoint: `POST /bff/transfer/list`
 
+The formal, tested description is [`openapi.yaml`](openapi.yaml). If the two differ,
+`openapi.yaml` is right.
+
 **Request body** (field names as observed):
 
 ```json
@@ -135,6 +138,7 @@ NIC_DEST_DIR   # local destination root
   "offset": 1,
   "limit": 20,
   "thirdpcs_list": [],
+  "upload_source_id_list": [],
   "device_id_list": [],
   "file_format_id_list": [],
   "lifetime": 30,
@@ -147,6 +151,8 @@ NIC_DEST_DIR   # local destination root
   `offset=1` returns items 1..`limit`; the next window is `offset + limit`
   (i.e. 1, 21, 41, …). `offset=0` is rejected with HTTP 500. Empty results
   mark the end. *(Confirmed live; an earlier "page number" reading was wrong.)*
+- `upload_source_id_list` is **required** (confirmed 2026-12-22); omitting it returns
+  HTTP 400 with `{"error_code": "E01_9001"}`. An empty list is accepted.
 - `limit` max ~20: the web app uses 20, and `limit=300` is rejected with 500.
 - Types are strict: `offset`/`limit`/`lifetime` are **integers**,
   `sort_condition`/`sort_desc` are **strings**. Sending the wrong type, or an
@@ -181,7 +187,7 @@ the grand total, so iterate until a short window. Each item in `item_list`
 | `thumbnail_file_status` | Thumbnail availability flag |
 | `device_name` | Camera that captured it, e.g. `NIKON Z f` |
 | `upload_date` | ISO-8601 w/ ms + offset, e.g. `...+02:00` |
-| `shooting_date` | ISO-8601 capture time (drives the YYYY/MM/DD layout) |
+| `shooting_date` | Camera clock time (drives the YYYY/MM/DD layout). **Mislabelled as UTC**: `11:05:14+00:00` means 11:05:14 on the camera, so ignore the offset |
 | `lifetime` | Remaining storing period in days (e.g. `29`) |
 | `picture_control_name` | Picture Control applied, e.g. `AUTO` |
 | `thirdpcs_transfer_status_list` | Per third-party-cloud transfer status |
@@ -571,7 +577,7 @@ sufficient to rewrite the backend from scratch.
   CGO_LDFLAGS="-L/usr/local/lib -lfuse-t -Wl,-rpath,/usr/local/lib" \
     go build -tags cmount -o rclone-nikon .
   ```
-  On Linux build `-tags cmount` against libfuse.
+  On Linux the plain build already includes rclone's native `mount` (needs fuse3).
 
 ### 11.3 Backend registration & options
 
@@ -656,7 +662,7 @@ Timeout ~5 min waiting for the user to finish login. Volatile headers
   Accept 200 and 206. This gives correct whole-file **and** random-access reads,
   which is what `mount` needs for photo apps that read headers/chunks.
 - No hashes are available ⇒ `Hashes() = hash.None`, `Hash() = ErrForUnsupported`.
-- `ModTime` from `shooting_date`/`upload_date`; `MimeType` from the filename.
+- `ModTime` from `shooting_date` (camera clock time, see §6)/`upload_date`; `MimeType` from the filename.
 
 ### 11.8 Token management
 
@@ -665,6 +671,8 @@ Timeout ~5 min waiting for the user to finish login. Volatile headers
   `client_id`) at `token_endpoint`. On success persist the new `access_token`,
   `token_expiry`, and — because **refresh tokens rotate** (§4) — the new
   `refresh_token`.
+- Refresh tokens are valid for **60 minutes**, so long-running processes refresh about
+  every 20 minutes even when idle, going by wall-clock time so that sleep counts.
 - Missing OIDC fields, or an `invalid_grant` / non-200 response, ⇒ a clear
   "run `rclone config reconnect <remote>:`" error (the SSO session has expired).
 
@@ -687,7 +695,7 @@ rclone-nikon lsf   mynikon:                    # browse the date tree
 rclone-nikon copy  mynikon:2026/07/04/ ./out/  # download a day
 mkdir -p ~/NikonCloud
 rclone-nikon mount mynikon: ~/NikonCloud \
-  --read-only --dir-cache-time 10m --vfs-cache-mode minimal
+  --read-only --dir-cache-time 1m --vfs-cache-mode full
 ```
 
 ### 11.11 Known constraints

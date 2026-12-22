@@ -30,3 +30,10 @@ venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Built rclone backend binary
+/rclone_backend/rclone-nikon
+
+# Mac app build output
+/macos_app/.build/
+/macos_app/build/

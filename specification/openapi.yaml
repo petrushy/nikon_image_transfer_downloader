@@ -1,0 +1,204 @@
+openapi: 3.1.0
+info:
+  title: Nikon Imaging Cloud (unofficial)
+  version: "2026-12-22"
+  summary: The parts of the private API that this repository uses.
+  description: |
+    Reverse-engineered from the web app and live responses. Nikon does not publish
+    or support this API. `info.version` is the date it was last checked.
+
+    The tests use this file, so update it first when the API changes:
+    see "Checking the API" in the top-level README. Background and behaviour that
+    does not fit here is in `specification.md`.
+
+    Response schemas list as `required` only what the tools depend on.
+servers:
+  - url: https://api.user.cwp.imagingcloud.nikon.com
+paths:
+  /bff/transfer/list:
+    post:
+      operationId: listImages
+      summary: List stored images, one page at a time
+      description: |
+        Send a browser-like `User-Agent`; other clients may be redirected to a
+        "sorry" page. A page shorter than `limit` is the last one.
+      security:
+        - accessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ListRequest"}
+      responses:
+        "200":
+          description: One page of images
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ListResponse"}
+        "400":
+          description: Invalid request, such as a missing or wrongly typed field
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {error_code: E01_9001}
+        "401": {description: Access token missing or expired}
+        "403": {description: Access token rejected}
+        "500": {description: "Out-of-range value, such as offset 0 or limit 300"}
+  /auth/realms/user/protocol/openid-connect/token:
+    servers:
+      - url: https://auth.accounts.cld.nikon.com
+    post:
+      operationId: refreshToken
+      summary: Exchange a refresh token for new tokens
+      description: Refresh tokens rotate, so always store the new one.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, refresh_token, client_id]
+              properties:
+                grant_type: {const: refresh_token}
+                refresh_token: {type: string}
+                client_id: {type: string, examples: [c0004]}
+      responses:
+        "200":
+          description: New tokens
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/TokenResponse"}
+        "400":
+          description: "`invalid_grant`: the login has expired, so log in again"
+components:
+  securitySchemes:
+    accessToken:
+      type: apiKey
+      in: header
+      name: access_token
+  schemas:
+    ListRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - country
+        - offset
+        - limit
+        - thirdpcs_list
+        - upload_source_id_list
+        - device_id_list
+        - file_format_id_list
+        - lifetime
+        - sort_condition
+        - sort_desc
+      properties:
+        country: {type: string, pattern: "^[A-Z]{2}$"}
+        offset:
+          type: integer
+          minimum: 1
+          description: 1-based position of the first item, not a page number
+        limit: {type: integer, minimum: 1, maximum: 20}
+        thirdpcs_list: {type: array, description: Empty means no filter}
+        upload_source_id_list:
+          type: array
+          description: Empty means no filter. Required since some time in July-December 2026.
+        device_id_list: {type: array, description: Empty means no filter}
+        file_format_id_list: {type: array, description: Empty means no filter}
+        lifetime: {type: integer, minimum: 0, maximum: 30}
+        sort_condition: {type: string}
+        sort_desc: {type: string, enum: ["0", "1"]}
+      example:
+        country: SE
+        offset: 1
+        limit: 20
+        thirdpcs_list: []
+        upload_source_id_list: []
+        device_id_list: []
+        file_format_id_list: []
+        lifetime: 30
+        sort_condition: "0"
+        sort_desc: "1"
+    ListResponse:
+      type: object
+      required: [item_info]
+      properties:
+        item_info:
+          type: object
+          required: [item_list]
+          properties:
+            total_items_count: {type: integer, minimum: 0}
+            item_list:
+              type: array
+              items: {$ref: "#/components/schemas/Item"}
+      example:
+        item_info:
+          total_items_count: 1
+          item_list:
+            - id: 01AAAAAAAAAAAAAAAAAAAAAAAA
+              name: _NZF0001.NEF
+              file_extension: RAW
+              lifetime: 30
+              thumbnail_file_status: "1"
+              upload_date: "2026-12-22T10:57:28.988+01:00"
+              device_name: NIKON Z f
+              c2pa_manifest_existance: "0"
+              upload_source_id: "00"
+              thumbnail_file_url: https://example.com/thumbnail
+              shooting_date: "2026-12-22T11:05:14.000+00:00"
+              picture_control_name: AUTO
+              original_file_url: https://example.com/original
+              thirdpcs_transfer_status_list:
+                - {id: "02", transfer_status: "3"}
+    Item:
+      type: object
+      required: [id, name, file_extension, original_file_url, shooting_date, upload_date]
+      properties:
+        id: {type: string, minLength: 1}
+        name: {type: string, minLength: 1}
+        file_extension:
+          type: string
+          description: A category such as RAW or JPEG, not the literal extension
+        lifetime: {type: integer, description: Days until the image is deleted}
+        thumbnail_file_status: {type: string}
+        thumbnail_file_url: {type: [string, "null"]}
+        original_file_url:
+          type: string
+          pattern: "^https://"
+          description: |
+            Short-lived presigned URL, so treat it as a secret. Supports GET, HEAD
+            and Range. HEAD is the only way to get the file size.
+        shooting_date:
+          type: string
+          pattern: "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?(\\+00:00|Z)$"
+          description: |
+            The camera's clock time mislabelled as UTC, so ignore the offset. The
+            pattern only allows a zero offset, so the live check fails if Nikon
+            ever corrects this.
+        upload_date:
+          type: string
+          pattern: "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d(\\.\\d+)?([+-]\\d\\d:\\d\\d|Z)$"
+          description: Upload time, with a correct offset
+        device_name: {type: [string, "null"]}
+        picture_control_name: {type: [string, "null"]}
+        c2pa_manifest_existance: {type: string, description: "Spelled this way by the API"}
+        upload_source_id: {type: string}
+        thirdpcs_transfer_status_list:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string}
+              transfer_status: {type: string}
+    Error:
+      type: object
+      required: [error_code]
+      properties:
+        error_code: {type: string}
+    TokenResponse:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token: {type: string}
+        refresh_token: {type: string}
+        expires_in: {type: integer, description: "Seconds, about 300"}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -241,6 +242,10 @@ func BrowserCapture(ctx context.Context) (*capturedAuth, error) {
 			return nil, ctx.Err()
 		case <-state.done:
 			fmt.Fprintln(os.Stderr, "Login detected — credentials captured.")
+			// Tokens usually arrive before the app fires its /bff/transfer/list
+			// request. Give that request a short grace window so we replay the
+			// real captured template instead of falling back to defaults.
+			state.awaitListTemplate(chromedpCtx, 8*time.Second)
 			return state.auth(), nil
 		case <-time.After(2 * time.Second):
 		}
@@ -445,6 +450,26 @@ func (s *browserCaptureState) readyLocked() {
 	}
 }
 
+// awaitListTemplate blocks until the /bff/transfer/list request template (URL and
+// body) has been captured, or the grace window / context elapses. It lets the
+// caller replay the real request rather than falling back to hardcoded defaults.
+func (s *browserCaptureState) awaitListTemplate(ctx context.Context, d time.Duration) {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		got := s.listURL != "" && len(s.listBody) > 0
+		s.mu.Unlock()
+		if got {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
 func (s *browserCaptureState) note(key, msg string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -463,10 +488,7 @@ func (s *browserCaptureState) auth() *capturedAuth {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	country := decodeJWTClaim(s.accessToken, "countryCode")
-	if country == "" {
-		country = "US"
-	}
+	country := tokenCountry(s.accessToken)
 
 	expiry := s.tokenExpiry
 	if expiry == 0 && s.expiresIn > 0 {
@@ -513,17 +535,25 @@ func (s *browserCaptureState) auth() *capturedAuth {
 	}
 }
 
+func tokenCountry(accessToken string) string {
+	if country := decodeJWTClaim(accessToken, "countryCode"); country != "" {
+		return country
+	}
+	return "US"
+}
+
 func defaultListBody(country string) map[string]interface{} {
 	return map[string]interface{}{
-		"country":             country,
-		"device_id_list":      []interface{}{},
-		"file_format_id_list": []interface{}{},
-		"lifetime":            30,
-		"limit":               20,
-		"offset":              1,
-		"sort_condition":      "0",
-		"sort_desc":           "1",
-		"thirdpcs_list":       []interface{}{},
+		"country":               country,
+		"upload_source_id_list": []interface{}{},
+		"device_id_list":        []interface{}{},
+		"file_format_id_list":   []interface{}{},
+		"lifetime":              30,
+		"limit":                 20,
+		"offset":                1,
+		"sort_condition":        "0",
+		"sort_desc":             "1",
+		"thirdpcs_list":         []interface{}{},
 	}
 }
 
@@ -600,11 +630,20 @@ func saveAuth(m configmap.Mapper, a *capturedAuth) error {
 	return nil
 }
 
+var errLoginExpired = errors.New("login expired")
+
+func isLoginExpired(err error) bool { return errors.Is(err, errLoginExpired) }
+
 // refreshAccessToken exchanges the stored refresh_token for a new access_token
 // via the OIDC token endpoint and persists the result.
-func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) (string, error) {
+func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) error {
+	// Another process may have renewed the login. Refresh tokens rotate, so
+	// always use the newest one.
+	if latest, ok := m.Get("refresh_token"); ok && latest != "" {
+		opt.RefreshToken = latest
+	}
 	if opt.RefreshToken == "" || opt.TokenEndpoint == "" || opt.ClientID == "" {
-		return "", fmt.Errorf(
+		return fmt.Errorf(
 			"no OIDC credentials in config — run: rclone config reconnect <remote>:")
 	}
 
@@ -616,21 +655,25 @@ func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) (
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, opt.TokenEndpoint,
 		strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("token refresh: %w", err)
+		return fmt.Errorf("token refresh: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("token refresh HTTP %d: %s — run: rclone config reconnect <remote>:",
-			resp.StatusCode, strings.TrimSpace(string(body)))
+		detail := strings.TrimSpace(string(body))
+		if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnauthorized {
+			return fmt.Errorf("token refresh HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return fmt.Errorf("%w: token refresh HTTP %d: %s — run: rclone config reconnect <remote>:",
+			errLoginExpired, resp.StatusCode, detail)
 	}
 
 	var payload struct {
@@ -639,7 +682,11 @@ func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) (
 		ExpiresIn    int64  `json:"expires_in"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", fmt.Errorf("decoding token response: %w", err)
+		return fmt.Errorf("decoding token response: %w", err)
+	}
+	if payload.AccessToken == "" {
+		return fmt.Errorf(
+			"token refresh: response had no access_token — run: rclone config reconnect <remote>:")
 	}
 
 	expiry := time.Now().Unix() + payload.ExpiresIn
@@ -655,5 +702,5 @@ func refreshAccessToken(ctx context.Context, m configmap.Mapper, opt *Options) (
 	opt.AccessToken = payload.AccessToken
 	opt.TokenExpiry = expiry
 	fs.Debugf(nil, "nikon: token refreshed, expires in %ds", payload.ExpiresIn)
-	return payload.AccessToken, nil
+	return nil
 }

@@ -30,7 +30,7 @@ import httpx
 from rich.console import Console
 from rich.table import Table
 
-from .auth import AuthError as EngineAuthError, TokenStore
+from .auth import AuthError as EngineAuthError, BrowserMissing, TokenStore
 from .config import (
     VALID_CONFIG_KEYS,
     config_file_path,
@@ -100,6 +100,8 @@ def _run_async(coro):  # type: ignore[no-untyped-def]
     """Run a coroutine, mapping known exceptions to clean CLI exits."""
     try:
         return asyncio.run(coro)
+    except BrowserMissing as exc:
+        _die(1, str(exc))
     except EngineAuthError as exc:
         raise click.ClickException(
             f"Authentication error: {exc}  (run `auth login` first)"

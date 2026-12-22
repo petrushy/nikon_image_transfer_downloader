@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/backend/overview"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config/configmap"
 	"github.com/rclone/rclone/fs/config/configstruct"
@@ -30,6 +31,16 @@ func init() {
 		Description: "Nikon Imaging Cloud (read-only)",
 		NewFs:       NewFs,
 		Config:      configFunc,
+		// Without this rclone logs a "no overview data found" error on every
+		// run, since it only ships metadata for its own backends.
+		Overview: &overview.BackendConfig{
+			Backend:       "nikon",
+			Name:          "Nikon Imaging Cloud",
+			Tier:          "Tier 4",
+			DataIntegrity: "Other",
+			Features:      []string{"ReadMimeType"},
+			Precision:     int64(time.Second),
+		},
 		Options: fs.Options{
 			{
 				Name:      "access_token",
@@ -123,9 +134,12 @@ type Fs struct {
 	opt      Options
 	m        configmap.Mapper
 	mu       sync.Mutex
+	fetchMu  sync.Mutex // serialises cache refills so concurrent callers don't stampede
 	items    []nikonItem
 	cachedAt time.Time
 	features *fs.Features
+
+	stopKeepAlive context.CancelFunc
 
 	// Parsed once from opt.ListHeaders / opt.ListBody.
 	listHeaders map[string]string
@@ -174,9 +188,14 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		m:    m,
 	}
 
+	f.opt.setDefaults()
 	if err := f.parseStoredJSON(); err != nil {
 		return nil, err
 	}
+	if len(f.listBody) == 0 {
+		f.listBody = defaultListBody(tokenCountry(f.opt.AccessToken))
+	}
+	f.startKeepAlive()
 
 	f.features = (&fs.Features{
 		ReadMimeType: true,
@@ -240,12 +259,13 @@ func (f *Fs) ensureToken(ctx context.Context) error {
 		return nil
 	}
 
-	newToken, err := refreshAccessToken(ctx, f.m, &f.opt)
-	if err != nil {
-		return err
-	}
-	f.opt.AccessToken = newToken
-	return nil
+	return refreshAccessToken(ctx, f.m, &f.opt)
+}
+
+func (f *Fs) accessToken() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opt.AccessToken
 }
 
 // ------------------------------------------------------------
@@ -258,6 +278,11 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 	body := make(map[string]interface{}, len(f.listBody)+2)
 	for k, v := range f.listBody {
 		body[k] = v
+	}
+	// Now required by the API (seen Dec 2026). Older saved configs lack it, and
+	// requests without it get HTTP 400 (E01_9001).
+	if _, ok := body["upload_source_id_list"]; !ok {
+		body["upload_source_id_list"] = []interface{}{}
 	}
 	body["offset"] = offset
 	body["limit"] = pageSize
@@ -278,7 +303,7 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 	for k, v := range f.listHeaders {
 		req.Header.Set(k, v)
 	}
-	req.Header.Set("access_token", f.opt.AccessToken)
+	req.Header.Set("access_token", f.accessToken())
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -291,7 +316,8 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 			resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("nikon API returned HTTP %d", resp.StatusCode)
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("nikon API returned HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(detail))
 	}
 
 	var payload struct {
@@ -377,31 +403,52 @@ func headContentLength(ctx context.Context, url string) (int64, error) {
 
 // fetchItems returns the cached item list, refreshing when the TTL has elapsed.
 func (f *Fs) fetchItems(ctx context.Context) ([]nikonItem, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	ttl := time.Duration(f.opt.CacheTTLS) * time.Second
-	if time.Since(f.cachedAt) < ttl && f.items != nil {
-		return f.items, nil
-	}
 
-	// Unlock temporarily while doing network I/O.
+	f.mu.Lock()
+	if time.Since(f.cachedAt) < ttl && f.items != nil {
+		items := f.items
+		f.mu.Unlock()
+		return items, nil
+	}
 	f.mu.Unlock()
+
+	// Serialise refills: only one goroutine hits the network for a cold or
+	// expired cache; the rest wait here and pick up the freshly filled cache.
+	f.fetchMu.Lock()
+	defer f.fetchMu.Unlock()
+
+	// Re-check: another goroutine may have refilled while we waited.
+	f.mu.Lock()
+	if time.Since(f.cachedAt) < ttl && f.items != nil {
+		items := f.items
+		f.mu.Unlock()
+		return items, nil
+	}
+	f.mu.Unlock()
+
 	if err := f.ensureToken(ctx); err != nil {
-		f.mu.Lock()
 		return nil, err
 	}
 	items, err := f.fetchAllItems(ctx)
-	if err == nil {
-		f.populateSizes(ctx, items)
-	}
-	f.mu.Lock()
 	if err != nil {
 		return nil, err
 	}
+	f.populateSizes(ctx, items)
+
+	f.mu.Lock()
 	f.items = items
 	f.cachedAt = time.Now()
-	return f.items, nil
+	f.mu.Unlock()
+	return items, nil
+}
+
+// invalidateCache forces the next fetchItems to re-fetch from the API, used to
+// re-resolve short-lived presigned URLs after a mounted read fails.
+func (f *Fs) invalidateCache() {
+	f.mu.Lock()
+	f.cachedAt = time.Time{}
+	f.mu.Unlock()
 }
 
 // ------------------------------------------------------------
@@ -427,12 +474,27 @@ func parseNikonDate(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("cannot parse date %q", s)
 }
 
-func itemRemote(it nikonItem) string {
-	dateStr := it.ShootDate
-	if dateStr == "" {
-		dateStr = it.UploadDate
+// itemDate returns the shooting date, falling back to the upload date.
+//
+// The API sends shooting_date as the camera's clock time mislabelled as UTC
+// (11:05:14+00:00 for a photo whose EXIF time is 11:05:14 local), so keep the
+// clock reading and treat it as local time. upload_date has a correct offset.
+func itemDate(it nikonItem) (time.Time, error) {
+	if it.ShootDate == "" {
+		return parseNikonDate(it.UploadDate)
 	}
-	t, err := parseNikonDate(dateStr)
+	t, err := parseNikonDate(it.ShootDate)
+	if err != nil {
+		return t, err
+	}
+	if _, offset := t.Zone(); offset == 0 {
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.Local)
+	}
+	return t, nil
+}
+
+func itemRemote(it nikonItem) string {
+	t, err := itemDate(it)
 	if err != nil {
 		return "unknown/" + it.Name
 	}
@@ -440,11 +502,7 @@ func itemRemote(it nikonItem) string {
 }
 
 func itemModTime(it nikonItem) time.Time {
-	dateStr := it.ShootDate
-	if dateStr == "" {
-		dateStr = it.UploadDate
-	}
-	t, err := parseNikonDate(dateStr)
+	t, err := itemDate(it)
 	if err != nil {
 		return time.Time{}
 	}
@@ -577,10 +635,10 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 // fs.Object
 // ------------------------------------------------------------
 
-func (o *Object) Fs() fs.Info        { return o.fs }
-func (o *Object) Remote() string      { return o.remote }
-func (o *Object) Size() int64         { return o.item.size }
-func (o *Object) Storable() bool      { return true }
+func (o *Object) Fs() fs.Info    { return o.fs }
+func (o *Object) Remote() string { return o.remote }
+func (o *Object) Size() int64    { return o.item.size }
+func (o *Object) Storable() bool { return true }
 
 func (o *Object) String() string {
 	if o == nil {
@@ -606,10 +664,34 @@ func (o *Object) MimeType(ctx context.Context) string {
 }
 
 // Open streams the object from its presigned URL, honouring Range/Seek options.
+//
+// Presigned CloudFront URLs are short-lived, but a mount can hold an Object far
+// longer than that (Finder/VFS caching), so the captured URL may have expired by
+// the time the user reads the file. On an auth/not-found status we invalidate the
+// listing cache, re-resolve this item to a fresh URL and retry once.
 func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, o.item.FileURL, nil)
+	body, status, err := o.get(ctx, o.item.FileURL, options...)
+	if err == nil {
+		return body, nil
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound {
+		if fresh, ok := o.fs.freshURL(ctx, o.remote); ok && fresh != o.item.FileURL {
+			body, _, retryErr := o.get(ctx, fresh, options...)
+			if retryErr == nil {
+				o.item.FileURL = fresh
+				return body, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+// get issues the ranged GET against url. On an HTTP error it returns the status
+// code (0 for transport errors) so the caller can decide whether to re-resolve.
+func (o *Object) get(ctx context.Context, url string, options ...fs.OpenOption) (io.ReadCloser, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
@@ -629,13 +711,28 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadClo
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("opening %s: %w", o.remote, err)
+		return nil, 0, fmt.Errorf("opening %s: %w", o.remote, err)
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		resp.Body.Close()
-		return nil, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, o.remote)
+		return nil, resp.StatusCode, fmt.Errorf("HTTP %d fetching %s", resp.StatusCode, o.remote)
 	}
-	return resp.Body, nil
+	return resp.Body, resp.StatusCode, nil
+}
+
+// freshURL invalidates the listing cache and re-resolves remote (relative to
+// f.root) to its current presigned URL.
+func (f *Fs) freshURL(ctx context.Context, remote string) (string, bool) {
+	abs := remote
+	if f.root != "" {
+		abs = f.root + "/" + remote
+	}
+	f.invalidateCache()
+	it, ok, err := f.findByAbsPath(ctx, abs)
+	if err != nil || !ok {
+		return "", false
+	}
+	return it.FileURL, true
 }
 
 func (o *Object) Update(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) error {
@@ -655,4 +752,3 @@ var (
 	_ fs.Object    = &Object{}
 	_ fs.MimeTyper = &Object{}
 )
-

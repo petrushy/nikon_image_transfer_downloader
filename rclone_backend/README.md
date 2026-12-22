@@ -4,8 +4,82 @@ A read-only [rclone](https://rclone.org) backend for **Nikon Imaging Cloud**,
 built as a standalone `rclone-nikon` binary. It lets you list, download and
 **mount** your camera's cloud transfers as a normal folder.
 
-This is an independent Go implementation; the Python program in the repo root is
-only a reference for the (undocumented) Nikon API.
+It is independent of the Python downloader in the
+[repository root](../README.md) and has its own login.
+
+## Quick start (macOS)
+
+You need [Go](https://go.dev/dl/) 1.26 or later, Google Chrome (for the login) and
+[fuse-t](https://www.fuse-t.org) (for mounting).
+
+```sh
+brew install go
+brew install --cask fuse-t
+git clone https://github.com/petrushy/nikon_image_transfer_downloader.git
+cd nikon_image_transfer_downloader/rclone_backend
+
+./build.sh                                    # 1. build ./rclone-nikon
+./rclone-nikon config create mynikon nikon    # 2. log in, in the Chrome window that opens
+./rclone-nikon lsl mynikon:                   # 3. check that your photos are listed
+
+mkdir -p ~/NikonCloud                         # 4. open the cloud as a folder
+./rclone-nikon mount mynikon: ~/NikonCloud \
+  --read-only --dir-cache-time 1m --vfs-cache-mode full
+```
+
+The mount runs until you press Ctrl-C. `mynikon` is a name you choose. Nikon deletes
+photos after about 30 days, so copy the ones you want to keep.
+
+### Linux
+
+The plain build includes mounting, which needs `fuse3` at run time. This has not been
+tested with this backend.
+
+```sh
+go build -o rclone-nikon .
+```
+
+## Use
+
+```sh
+./rclone-nikon lsf  mynikon:                    # list the date tree
+./rclone-nikon lsl  mynikon:2026/07/04/         # list with sizes
+./rclone-nikon copy mynikon:2026/07/04/ ./out/  # download a day
+./rclone-nikon config reconnect mynikon:        # log in again
+```
+
+Use `rclone-nikon`, not a regular `rclone`, which does not include this backend. Both
+read the same rclone config file, so your other remotes work here too.
+
+### Mount options
+
+- **Keep `--vfs-cache-mode full`.** macOS reads files out of order, and without the
+  disk cache each jump opens a new connection to Nikon. Copying one 28 MB photo took
+  102 s with `minimal` and 8 s with `full`. The cache is cleaned up automatically.
+- **Login:** Nikon ends a login after 60 minutes without renewal. While mounted, the
+  backend renews it about every 20 minutes. If the Mac sleeps for longer than an hour,
+  you will probably have to log in again.
+- **New photos** can take a few minutes to appear. The backend caches its listing for
+  5 minutes (`cache_ttl_s`), on top of `--dir-cache-time`.
+
+The volume is named "Nikon Image Transfer"; use `--volname` to change it.
+
+With fuse-t, Finder's sidebar shows `fuse-t` rather than the volume name. To change
+that too, use fuse-t's SMB mode, which accepts a custom name (no spaces). These
+options are specific to fuse-t and do not work with macFUSE:
+
+```sh
+  -o backend=smb -o location=Nikon-Image-Transfer
+```
+
+## Troubleshooting
+
+| Problem | What to do |
+|---------|------------|
+| `invalid_grant` or "Token is not active" | The login has expired. Run `./rclone-nikon config reconnect mynikon:` |
+| No photos listed | Check [Nikon's site](https://imagingcloud.nikon.com/transfer/list/). They may still be on the camera, or have expired. |
+| `HTTP 400` with an `error_code` | Nikon has probably changed the API. Update and rebuild; if it persists, open an issue with the error code. |
+| Reading photos is very slow | Mount with `--vfs-cache-mode full`. |
 
 ## How it works
 
@@ -28,56 +102,14 @@ only a reference for the (undocumented) Nikon API.
 The listing is cached for `cache_ttl_s` seconds (default 300) to avoid re-fetching
 and re-HEADing on every operation.
 
-## Build
-
-Plain binary (list/copy, no mount):
-
-```sh
-go build -o rclone-nikon .
-```
-
-With FUSE **mount** support on macOS via [fuse-t](https://www.fuse-t.org):
-
-```sh
-brew install fuse-t
-./build.sh          # sets the fuse-t CGO flags and builds with -tags cmount
-```
-
-On Linux, build with `-tags cmount` against libfuse, or use `rclone mount` from a
-standard rclone build pointed at this backend.
-
-## Configure
-
-```sh
-./rclone-nikon config create mynikon nikon      # opens a browser to log in
-# or, to refresh an expired login:
-./rclone-nikon config reconnect mynikon:
-```
-
 Config keys (all set automatically by `config`; see `backend/nikon/nikon.go`):
 `access_token`, `refresh_token`, `token_endpoint`, `client_id`, `list_url`,
 `list_headers`, `list_body`, `token_expiry`, `cache_ttl_s`.
 
-## Use
-
-```sh
-./rclone-nikon lsf   mynikon:                    # list the date tree
-./rclone-nikon lsl   mynikon:2026/07/04/         # list with sizes
-./rclone-nikon copy  mynikon:2026/07/04/ ./out/  # download a day
-
-# Mount as a folder (read-only):
-mkdir -p ~/NikonCloud
-./rclone-nikon mount mynikon: ~/NikonCloud \
-  --read-only --dir-cache-time 10m --vfs-cache-mode minimal
-```
-
-If listing fails with `token refresh HTTP 400: invalid_grant`, the stored refresh
-token has expired — run `rclone config reconnect mynikon:` to log in again.
-
 ## Tests
 
 ```sh
-go test ./backend/nikon/
+go test -count=1 ./...   # -count=1: Go does not notice changes to openapi.yaml
 ```
 
 ## Developer guide
@@ -87,8 +119,11 @@ go test ./backend/nikon/
 | File | Responsibility |
 |------|----------------|
 | `rclone.go` | `main` — a normal rclone binary that blank-imports the Nikon backend so `fs.Register` runs. |
+| `mount_name.go` | Default volume name for mounted Nikon remotes. |
 | `backend/nikon/nikon.go` | The backend proper: option/registration, the `fs.Fs` and `fs.Object` implementations, listing, the virtual date tree, sizing, downloads. |
 | `backend/nikon/auth.go` | Browser login (chromedp), token/session capture, and OIDC refresh. |
+| `backend/nikon/keepalive.go` | Renews the login while idle, and defaults for a config with only tokens. |
+| `cmd/nikon-drive/` | Small rclone for the [Mac app](../macos_app/README.md), with only the Nikon backend and `nfsmount`. |
 | `backend/nikon/*_test.go` | Unit tests (header sanitising, capture-state readiness, HEAD sizing). |
 
 The module path is `github.com/sepehy/rclone-nikon-backend`; the backend imports

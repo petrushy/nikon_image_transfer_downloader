@@ -55,6 +55,18 @@ def parse_timestamp(value: object) -> datetime | None:
     return None
 
 
+def parse_shooting_date(value: object) -> datetime | None:
+    """Parse ``shooting_date``, which is camera clock time mislabelled as UTC.
+
+    The API sends e.g. ``11:05:14+00:00`` for a photo whose EXIF time is
+    11:05:14 local. Keep the clock reading and treat it as local time.
+    """
+    parsed = parse_timestamp(value)
+    if parsed is None or parsed.utcoffset():  # a real, non-zero offset
+        return parsed
+    return parsed.replace(tzinfo=None).astimezone()
+
+
 @dataclass
 class ImageItem:
     """One image in the cloud transfer list."""
@@ -93,7 +105,7 @@ class ImageItem:
             original_file_size=size,
             thumbnail_file_url=data.get("thumbnail_file_url") or None,
             device_name=str(data.get("device_name", "")),
-            shooting_date=parse_timestamp(data.get("shooting_date")),
+            shooting_date=parse_shooting_date(data.get("shooting_date")),
             upload_date=parse_timestamp(data.get("upload_date")),
             lifetime=lt,
             raw=data,
