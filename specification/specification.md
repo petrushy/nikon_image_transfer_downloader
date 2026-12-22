@@ -135,6 +135,7 @@ NIC_DEST_DIR   # local destination root
   "offset": 1,
   "limit": 20,
   "thirdpcs_list": [],
+  "upload_source_id_list": [],
   "device_id_list": [],
   "file_format_id_list": [],
   "lifetime": 30,
@@ -147,6 +148,8 @@ NIC_DEST_DIR   # local destination root
   `offset=1` returns items 1..`limit`; the next window is `offset + limit`
   (i.e. 1, 21, 41, …). `offset=0` is rejected with HTTP 500. Empty results
   mark the end. *(Confirmed live; an earlier "page number" reading was wrong.)*
+- `upload_source_id_list` is **required** (confirmed 2026-12-22); omitting it returns
+  HTTP 400 with `{"error_code": "E01_9001"}`. An empty list is accepted.
 - `limit` max ~20: the web app uses 20, and `limit=300` is rejected with 500.
 - Types are strict: `offset`/`limit`/`lifetime` are **integers**,
   `sort_condition`/`sort_desc` are **strings**. Sending the wrong type, or an

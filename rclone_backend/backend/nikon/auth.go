@@ -539,15 +539,16 @@ func (s *browserCaptureState) auth() *capturedAuth {
 
 func defaultListBody(country string) map[string]interface{} {
 	return map[string]interface{}{
-		"country":             country,
-		"device_id_list":      []interface{}{},
-		"file_format_id_list": []interface{}{},
-		"lifetime":            30,
-		"limit":               20,
-		"offset":              1,
-		"sort_condition":      "0",
-		"sort_desc":           "1",
-		"thirdpcs_list":       []interface{}{},
+		"country":               country,
+		"upload_source_id_list": []interface{}{},
+		"device_id_list":        []interface{}{},
+		"file_format_id_list":   []interface{}{},
+		"lifetime":              30,
+		"limit":                 20,
+		"offset":                1,
+		"sort_condition":        "0",
+		"sort_desc":             "1",
+		"thirdpcs_list":         []interface{}{},
 	}
 }
 

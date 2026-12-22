@@ -260,6 +260,11 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 	for k, v := range f.listBody {
 		body[k] = v
 	}
+	// Now required by the API (seen Dec 2026). Older saved configs lack it, and
+	// requests without it get HTTP 400 (E01_9001).
+	if _, ok := body["upload_source_id_list"]; !ok {
+		body["upload_source_id_list"] = []interface{}{}
+	}
 	body["offset"] = offset
 	body["limit"] = pageSize
 
@@ -292,7 +297,8 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 			resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("nikon API returned HTTP %d", resp.StatusCode)
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("nikon API returned HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(detail))
 	}
 
 	var payload struct {
@@ -599,10 +605,10 @@ func (f *Fs) Rmdir(ctx context.Context, dir string) error {
 // fs.Object
 // ------------------------------------------------------------
 
-func (o *Object) Fs() fs.Info        { return o.fs }
-func (o *Object) Remote() string      { return o.remote }
-func (o *Object) Size() int64         { return o.item.size }
-func (o *Object) Storable() bool      { return true }
+func (o *Object) Fs() fs.Info    { return o.fs }
+func (o *Object) Remote() string { return o.remote }
+func (o *Object) Size() int64    { return o.item.size }
+func (o *Object) Storable() bool { return true }
 
 func (o *Object) String() string {
 	if o == nil {
@@ -716,4 +722,3 @@ var (
 	_ fs.Object    = &Object{}
 	_ fs.MimeTyper = &Object{}
 )
-
