@@ -56,6 +56,9 @@ read the same rclone config file, so your other remotes work here too.
 - **Keep `--vfs-cache-mode full`.** macOS reads files out of order, and without the
   disk cache each jump opens a new connection to Nikon. Copying one 28 MB photo took
   102 s with `minimal` and 8 s with `full`. The cache is cleaned up automatically.
+- **Login:** Nikon ends a login after 60 minutes without renewal. While mounted, the
+  backend renews it about every 20 minutes. If the Mac sleeps for longer than an hour,
+  you will probably have to log in again.
 - **New photos** can take a few minutes to appear. The backend caches its listing for
   5 minutes (`cache_ttl_s`), on top of `--dir-cache-time`.
 
@@ -119,6 +122,8 @@ go test -count=1 ./...   # -count=1: Go does not notice changes to openapi.yaml
 | `mount_name.go` | Default volume name for mounted Nikon remotes. |
 | `backend/nikon/nikon.go` | The backend proper: option/registration, the `fs.Fs` and `fs.Object` implementations, listing, the virtual date tree, sizing, downloads. |
 | `backend/nikon/auth.go` | Browser login (chromedp), token/session capture, and OIDC refresh. |
+| `backend/nikon/keepalive.go` | Renews the login while idle, and defaults for a config with only tokens. |
+| `cmd/nikon-drive/` | Small rclone for the [Mac app](../macos_app/README.md), with only the Nikon backend and `nfsmount`. |
 | `backend/nikon/*_test.go` | Unit tests (header sanitising, capture-state readiness, HEAD sizing). |
 
 The module path is `github.com/sepehy/rclone-nikon-backend`; the backend imports

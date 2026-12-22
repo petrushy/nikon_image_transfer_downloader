@@ -139,6 +139,8 @@ type Fs struct {
 	cachedAt time.Time
 	features *fs.Features
 
+	stopKeepAlive context.CancelFunc
+
 	// Parsed once from opt.ListHeaders / opt.ListBody.
 	listHeaders map[string]string
 	listBody    map[string]interface{}
@@ -186,9 +188,14 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		m:    m,
 	}
 
+	f.opt.setDefaults()
 	if err := f.parseStoredJSON(); err != nil {
 		return nil, err
 	}
+	if len(f.listBody) == 0 {
+		f.listBody = defaultListBody(tokenCountry(f.opt.AccessToken))
+	}
+	f.startKeepAlive()
 
 	f.features = (&fs.Features{
 		ReadMimeType: true,
@@ -252,12 +259,13 @@ func (f *Fs) ensureToken(ctx context.Context) error {
 		return nil
 	}
 
-	newToken, err := refreshAccessToken(ctx, f.m, &f.opt)
-	if err != nil {
-		return err
-	}
-	f.opt.AccessToken = newToken
-	return nil
+	return refreshAccessToken(ctx, f.m, &f.opt)
+}
+
+func (f *Fs) accessToken() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opt.AccessToken
 }
 
 // ------------------------------------------------------------
@@ -295,7 +303,7 @@ func (f *Fs) fetchPage(ctx context.Context, offset int) ([]nikonItem, error) {
 	for k, v := range f.listHeaders {
 		req.Header.Set(k, v)
 	}
-	req.Header.Set("access_token", f.opt.AccessToken)
+	req.Header.Set("access_token", f.accessToken())
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

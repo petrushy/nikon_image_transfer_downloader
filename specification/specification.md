@@ -671,6 +671,8 @@ Timeout ~5 min waiting for the user to finish login. Volatile headers
   `client_id`) at `token_endpoint`. On success persist the new `access_token`,
   `token_expiry`, and — because **refresh tokens rotate** (§4) — the new
   `refresh_token`.
+- Refresh tokens are valid for **60 minutes**, so long-running processes refresh about
+  every 20 minutes even when idle, going by wall-clock time so that sleep counts.
 - Missing OIDC fields, or an `invalid_grant` / non-200 response, ⇒ a clear
   "run `rclone config reconnect <remote>:`" error (the SSO session has expired).
 
