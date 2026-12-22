@@ -43,6 +43,7 @@ with `list` and `download --dest <temporary folder>`.
 - **Do not commit the `rclone-nikon` binary.**
 - **No fixes that require users to edit system files.**
 - **Keep Nikon API code out of the Mac app.** It belongs in the Go backend.
+- **Never replace existing files** when copying automatically: they may be edited.
 - Keep the READMEs in step with commands, options and defaults.
 
 ## API pitfalls

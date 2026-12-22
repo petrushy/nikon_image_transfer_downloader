@@ -12,8 +12,8 @@ tools and a Mac app. All are read-only: they never upload, change or delete anyt
 | Start here | [Quick start](#quick-start) below | [rclone_backend/README.md](rclone_backend/README.md) |
 
 **On a Mac and prefer an app?** The menu bar app
-[Image Transfer for Nikon](macos_app/README.md) shows the cloud as a drive in Finder. It is an early
-version that you currently have to build yourself.
+[Image Transfer for Nikon](macos_app/README.md) shows the cloud as a drive in Finder
+and can copy new photos to a folder automatically. It is an early version that you currently have to build yourself.
 
 Each tool has its own login.
 

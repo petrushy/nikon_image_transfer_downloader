@@ -35,6 +35,19 @@ final class Drive: ObservableObject {
     /// Files on the drive when last counted. Nil if the drive did not answer.
     @Published private(set) var fileCount: Int?
 
+    @Published var copySettings = CopySettings.load() {
+        didSet {
+            guard copySettings != oldValue else { return }
+            copySettings.save()
+            sendCopySettings()
+        }
+    }
+    @Published private(set) var copyStatus: CopyStatus? {
+        didSet { keepAwake(copyStatus?.state == "copying") }
+    }
+
+    var icon: String { copyStatus?.failed == true ? "exclamationmark.triangle" : state.icon }
+
     var label: String {
         guard state == .connected, let fileCount else { return state.label }
         return "Connected – \(fileCount) \(fileCount == 1 ? "file" : "files")"
@@ -45,7 +58,10 @@ final class Drive: ObservableObject {
         .appendingPathComponent("Image Transfer for Nikon")
 
     private var process: Process?
+    private var helperInput: FileHandle?
     private var disconnecting: Task<Void, Never>?
+    private var copyingOnce = false
+    private var copyActivity: NSObjectProtocol?
     private var lastError = ""
     private var counting = false
 
@@ -80,6 +96,7 @@ final class Drive: ObservableObject {
         if let process {
             state = .disconnecting
             self.process = nil
+            stopCopying()
             // Unmount before stopping the helper: it would use `diskutil`, which
             // can wait a long time for other apps. The helper stops by itself
             // after a normal unmount, but does not notice a forced one.
@@ -123,6 +140,8 @@ final class Drive: ObservableObject {
 
     func openInFinder() { NSWorkspace.shared.open(mountPoint) }
 
+    func openCopies() { NSWorkspace.shared.open(URL(fileURLWithPath: copySettings.folder)) }
+
     func fail(_ reason: String) { state = .failed(reason) }
 
     /// Removes a mount left behind if the app did not quit normally.
@@ -138,8 +157,14 @@ final class Drive: ObservableObject {
         process.executableURL = Bundle.main.url(forAuxiliaryExecutable: "nikon-drive")
         process.arguments = [
             "nfsmount", "nikon:", mountPoint.path, "--config", Login.configFile.path,
-            "--read-only", "--vfs-cache-mode", "full", "--dir-cache-time", "1m",
+            "--read-only", "--vfs-cache-mode", "full", "--dir-cache-time", "1m", "--timeout", "30s", "--copy-control",
         ]
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        // Without this, writing to a helper that just stopped would end the app.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        Task { await readCopyStatus(output.fileHandleForReading, from: process) }
         let errors = Pipe()
         process.standardError = errors
         errors.fileHandleForReading.readabilityHandler = { handle in
@@ -152,7 +177,55 @@ final class Drive: ObservableObject {
             Task { @MainActor in self.helperStopped(process) }
         }
         try process.run()
+        helperInput = input.fileHandleForWriting
         return process
+    }
+
+    /// Starts a check right away, also if automatic copying is off.
+    func syncNow() {
+        guard canSyncNow else { return }
+        sendCopySettings(once: true)
+    }
+
+    /// Not while busy, as new settings make the helper start over.
+    var canSyncNow: Bool { state == .connected && copyStatus?.busy != true }
+
+    private func sendCopySettings(once: Bool = false) {
+        copyStatus = nil
+        copyingOnce = once && !copySettings.enabled
+        guard state == .connected else { return }
+        if copySettings.enabled || once { copySettings.createDefaultFolder() }
+        try? helperInput?.write(contentsOf: copySettings.message(once: once))
+    }
+
+    /// The helper stops copying, and removes unfinished files, when its input ends.
+    private func stopCopying() {
+        try? helperInput?.close()
+        helperInput = nil
+        copyStatus = nil
+    }
+
+    /// Stops the Mac from going to sleep by itself in the middle of a copy.
+    private func keepAwake(_ awake: Bool) {
+        if awake, copyActivity == nil {
+            copyActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .suddenTerminationDisabled], reason: "Copying new photos")
+        } else if !awake, let activity = copyActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            copyActivity = nil
+        }
+    }
+
+    private func readCopyStatus(_ output: FileHandle, from process: Process) async {
+        do {
+            for try await line in output.bytes.lines {
+                guard process === self.process, copySettings.enabled || copyingOnce,
+                      var status = try? JSONDecoder().decode(CopyStatus.self, from: Data(line.utf8))
+                else { continue }
+                status.willRetry = copySettings.enabled
+                copyStatus = status
+            }
+        } catch {}
     }
 
     private func read(_ text: String, from process: Process) {
@@ -170,6 +243,7 @@ final class Drive: ObservableObject {
     private func helperStopped(_ process: Process) {
         guard process === self.process else { return }
         self.process = nil
+        stopCopying()
         removeMountPoint()
         // Ejecting the drive in Finder also ends up here.
         if state == .connected { state = .disconnected } else {
@@ -183,6 +257,7 @@ final class Drive: ObservableObject {
             if isMounted {
                 state = .connected
                 countFiles()
+                sendCopySettings()
                 if openFinder { openInFinder() }
                 await watchMount(process)
                 return
