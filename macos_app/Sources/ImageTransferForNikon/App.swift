@@ -7,7 +7,7 @@ struct ImageTransferForNikonApp: App {
 
     var body: some Scene {
         MenuBarExtra("Image Transfer for Nikon", systemImage: drive.state.icon) {
-            Text(drive.state.label)
+            Text(drive.label)
             Divider()
             switch drive.state {
             case .loggedOut:
@@ -30,6 +30,11 @@ struct ImageTransferForNikonApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { _ in
+            Task { @MainActor in Drive.shared.countFiles() }
+        }
         Task {
             await Drive.shared.cleanUpAfterCrash()
             if Login.exists {

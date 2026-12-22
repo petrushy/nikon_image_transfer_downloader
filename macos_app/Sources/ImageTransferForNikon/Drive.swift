@@ -32,6 +32,14 @@ final class Drive: ObservableObject {
 
     @Published private(set) var state: State = Login.exists ? .disconnected : .loggedOut
 
+    /// Files on the drive when last counted. Nil if the drive did not answer.
+    @Published private(set) var fileCount: Int?
+
+    var label: String {
+        guard state == .connected, let fileCount else { return state.label }
+        return "Connected – \(fileCount) \(fileCount == 1 ? "file" : "files")"
+    }
+
     /// Finder shows the folder's name as the name of the drive.
     let mountPoint = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Image Transfer for Nikon")
@@ -39,11 +47,13 @@ final class Drive: ObservableObject {
     private var process: Process?
     private var disconnecting: Task<Void, Never>?
     private var lastError = ""
+    private var counting = false
 
     func connect(openFinder: Bool) {
         guard process == nil, disconnecting == nil else { return }
         state = .connecting
         lastError = ""
+        fileCount = nil
         do {
             try FileManager.default.createDirectory(at: mountPoint, withIntermediateDirectories: true)
             let process = try launchHelper()
@@ -81,6 +91,34 @@ final class Drive: ObservableObject {
         }
         removeMountPoint()
         state = Login.exists ? .disconnected : .loggedOut
+    }
+
+    /// Reads the drive itself, so a count also shows that the drive works.
+    func countFiles() {
+        guard state == .connected, !counting, let process else { return }
+        counting = true
+        let folder = mountPoint
+        Task {
+            let count = await Task.detached { Self.countFiles(in: folder) }.value
+            counting = false
+            if process === self.process { fileCount = isMounted ? count : nil }
+        }
+        Task {
+            await pause(5)
+            if counting, process === self.process { fileCount = nil }
+        }
+    }
+
+    private nonisolated static func countFiles(in folder: URL) -> Int? {
+        var failed = false
+        guard let items = FileManager.default.enumerator(
+            at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles,
+            errorHandler: { _, _ in failed = true; return false })
+        else { return nil }
+        var count = 0
+        for case let item as URL in items
+        where (try? item.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true { count += 1 }
+        return failed ? nil : count
     }
 
     func openInFinder() { NSWorkspace.shared.open(mountPoint) }
@@ -144,6 +182,7 @@ final class Drive: ObservableObject {
             guard process === self.process else { return }
             if isMounted {
                 state = .connected
+                countFiles()
                 if openFinder { openInFinder() }
                 await watchMount(process)
                 return
